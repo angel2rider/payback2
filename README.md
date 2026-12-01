@@ -1,4 +1,30 @@
-# Payback 2 — Web Port (WebAssembly + WebGPU / WebGL2)
+# Payback 2 — Native + Web Port
+
+> [!IMPORTANT]
+> **Apple Silicon:** run `./play_native.sh`. It builds the native launcher and runs the ARM64 engine through ANGLE (Metal). Click **PLAY** to start. In a match, press **F8** to capture the mouse. Use **WASD** or the arrow keys to move, hold **right-click** and move the mouse to aim, and **left-click** to fire. Press **Escape** to release capture. See [native launch details](PAYBACK_NATIVE_PLAYABLE.md).
+
+## Static browser build
+
+Serve the repository root and open [the static launcher](http://127.0.0.1:8011/web/translated/) in a recent Chrome with WebGL2 and WebAssembly JavaScript Promise Integration (JSPI):
+
+```bash
+python3 -m http.server 8011 --bind 127.0.0.1
+```
+
+The launcher runs the statically translated `wasm_translator/scene.wasm` with WebGL2 and the local 841-asset manifest. To rebuild and verify startup, run these commands from the repository root with Python (Capstone and pyelftools) and a JSPI-capable Node.js:
+
+```bash
+python3 wasm_translator/build_scene.py
+node wasm_translator/validate_scene_boot.mjs
+```
+
+In desktop Chrome, open **PLAY → Campaign → Crook → One Man Army**. Dismiss **How to Play** after the text finishes and **Tank Controls** when it appears. Click **Enable mouse + WASD** for the same controls as the native build: WASD or arrow keys to move, hold right-click and move the mouse to aim, and left-click to fire. Press **Escape** to release capture. You can also press and drag the on-screen D-pad at bottom left.
+
+The static build fixes stretched characters by correctly sign-extending the packed rotations used for their inverse-bind poses. The rebuilt `scene.wasm` (SHA-256 `6543e22b250dc554b1e92fb749db88f6c1d825b123cf940e1c0c9c1a8423189f`) passed all 15 strict startup checks with 841 local assets. Headed Chrome captures show intact characters in the Brawl flyby and during the match.
+
+Android Chrome and iPhone Safari gameplay remain untested on devices. A visible macOS WKWebView reached a fresh menu; that check covered WebKit startup on desktop. The browser build uses a fixed 384 MiB Wasm memory and prefetches about 107 MiB of assets. Serve it over HTTPS when opening from another device so the Web Crypto integrity checks work.
+
+See `WEB_PORT_HANDOFF.md` for the history of the separate emulator-based browser build.
 
 A cross-platform web port of *Payback 2: The Battle Sandbox*, executing the game engine in the browser via **WebAssembly (WASM)**, modern web graphics (**WebGPU / WebGL2**), and the **Web Audio API**.
 

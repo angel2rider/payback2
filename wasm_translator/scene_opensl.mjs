@@ -1,0 +1,636 @@
+/** scene_opensl.mjs — silent OpenSL ES 1.0 object model for the static port.
+ *
+ * Runtime-facing contract
+ * -----------------------
+ * This module is a *separate, scoped* shim: it does not touch scene_runtime.mjs
+ * or the browser emulator.  The translated engine imports exactly one OpenSL
+ * symbol (`slCreateEngine`, PLT 0x378910); every other call goes through a
+ * vtable pointer we hand back.  We reproduce port/src/opensles_shim.c
+ * faithfully, but every function pointer in a guest-visible vtable is a real
+ * *guest callable address* obtained from `bindTarget`, so a translated `blr`
+ * (lowered to `host_call(target, X0..X7)`) reaches a host handler with the
+ * original AArch64 argument registers.  No native JS function object is ever
+ * stored in guest memory.
+ *
+ * Verified call sites (raw img+0xeb544..0xeb774, see the C header comment):
+ *   0xeb588 bl slCreateEngine(0x378910)
+ *   0xeb59c Realize            object_vtbl[0x00]
+ *   0xeb5c0 GetInterface       object_vtbl[0x18]  IID from GOT 0x38dc68 (ENGINE)
+ *   0xeb5e8 CreateOutputMix    engine_vtbl[0x38]
+ *   0xeb600 Realize            object_vtbl[0x00]  (mix)
+ *   0xeb69c CreateAudioPlayer  engine_vtbl[0x10]  IID from GOT 0x38dc70 (BQ)
+ *   0xeb6b0 Realize            object_vtbl[0x00]  (player)
+ *   0xeb6d8 GetInterface       object_vtbl[0x18]  IID from GOT 0x38dc78 (PLAY)
+ *   0xeb6f8 GetInterface       object_vtbl[0x18]  IID = BQ (x19)
+ *   0xeb714 BQ RegisterCallback play/BQ cell + 0x18 (cb=0xeb500, ctx=0)
+ *   0xeb728 PLAY SetPlayState   play cell + 0x00 (3 = PLAYING)
+ *   0xeb744 BQ Enqueue          bq cell + 0x00 (4096 bytes)
+ * So these offsets are part of the ABI and are exported as `SL_VTBL` below.
+ *
+ * Install from the scene runtime *after* the OpenSL data GOT slots have been
+ * written (scene_runtime.mjs `putData(0x38dc68/70/78, uuid, true)`):
+ *
+ *   const sl = installSceneOpenSL({
+ *     engine: adapter.engine,                 // Unicorn-like mem/reg access
+ *     alloc: (n) => allocator(n),             // guest allocator (returns ptr)
+ *     free: libc?.free,                       // used only by sl.dispose()
+ *     register: adapter.register,             // name -> handler(e)
+ *     bindTarget: (name, handler) => addr,    // MUST return a unique guest address
+ *     interfaceIds: {                         // UUID *pointers* (value of the
+ *       SL_IID_ENGINE: 0x...,                 //   pointer variable behind the GOT)
+ *       SL_IID_PLAY: 0x...,
+ *       SL_IID_ANDROIDSIMPLEBUFFERQUEUE: 0x...,
+ *     },
+ *   });
+ *
+ * `bindTarget` owns the callable-address namespace: this module never invents
+ * an address for a method, it only stores whatever bindTarget returns at the
+ * native slot offset.  Duplicate addresses are rejected.  `register` receives
+ * `slCreateEngine` plus every named vtable method so a symbol-map dispatcher
+ * can also resolve them by name.  `interfaceIds` are compared by *exact
+ * pointer identity* only (the native `iid_is` accepts the UUID pointer or the
+ * address of the pointer variable behind the GOT).  Missing IDs throw; an
+ * unknown IID returns SL_RESULT_FEATURE_UNSUPPORTED with a NULL out-param —
+ * there is deliberately no fake success path.
+ *
+ * Audio is SILENT: Enqueue counts buffers and RegisterCallback remembers the
+ * callback, but no callback ever fires.  This is intentional — the game logic
+ * runs without a CoreAudio/WebAudio sink.  `stats.callbacksFired` stays 0.
+ *
+ * Browser-safe: no node: imports, no filesystem access, no Web Audio usage.
+ */
+
+/** SLint32 result codes (OpenSLES.h / port/src/opensles_shim.c). */
+export const SL_RESULT = Object.freeze({
+  SUCCESS: 0x00000000,
+  PARAMETER_INVALID: 0x00000002,
+  MEMORY_FAILURE: 0x00000004,
+  FEATURE_UNSUPPORTED: 0x0000000c,
+});
+
+/** SLObjectItf state values. */
+export const SL_OBJECT_STATE = Object.freeze({ UNREALIZED: 1, REALIZED: 2 });
+
+/** SLPlayItf play states (1..3 are the 1.0 constants; native stores any u32). */
+export const SL_PLAYSTATE = Object.freeze({ STOPPED: 1, PAUSED: 2, PLAYING: 3 });
+
+export const SL_TIME_UNKNOWN = 0xffffffff;
+
+/** Internal object kinds (never guest-visible, mirrors the C enum). */
+export const SL_KIND = Object.freeze({ ENGINE: 1, MIX: 2, PLAYER: 3 });
+
+/** Byte offsets of every guest-visible vtable slot.  Do not renumber: the
+ *  engine's `ldr x8,[x8,#off] / blr x8` sites depend on these exact values. */
+export const SL_VTBL = Object.freeze({
+  Object: Object.freeze({
+    Realize: 0x00, Resume: 0x08, GetState: 0x10, GetInterface: 0x18,
+    RegisterCallback: 0x20, AbortAsyncOperation: 0x28, Destroy: 0x30,
+    SetPriority: 0x38, GetPriority: 0x40, SetLossOfControlInterfaces: 0x48,
+  }),
+  Engine: Object.freeze({
+    CreateLEDDevice: 0x00, CreateVibraDevice: 0x08,
+    CreateAudioPlayer: 0x10, CreateAudioRecorder: 0x18,
+    CreateMidiPlayer: 0x20, CreateListener: 0x28, Create3DGroup: 0x30,
+    CreateOutputMix: 0x38, CreateMetadataExtractor: 0x40,
+    CreateExtensionObject: 0x48, QueryNumSupportedInterfaces: 0x50,
+    QuerySupportedInterfaces: 0x58, QueryNumSupportedExtensions: 0x60,
+  }),
+  Play: Object.freeze({
+    SetPlayState: 0x00, GetPlayState: 0x08, GetDuration: 0x10,
+    GetPosition: 0x18, RegisterCallback: 0x20, SetCallbackEventsMask: 0x28,
+    GetCallbackEventsMask: 0x30, SetMarkerPosition: 0x38,
+    ClearMarkerPosition: 0x40, GetMarkerPosition: 0x48,
+    SetPositionUpdatePeriod: 0x50, GetPositionUpdatePeriod: 0x58,
+    SetPosition: 0x60, SetPositionPad: 0x68,
+  }),
+  BufferQueue: Object.freeze({
+    Enqueue: 0x00, Clear: 0x08, GetState: 0x10, RegisterCallback: 0x18,
+  }),
+});
+
+/** GOT slots written by scene_runtime.mjs (address-of-pointer-variable form).
+ *  Used only to discover the pointer-variable alias for exact identity checks;
+ *  no address here is used as a callable target. */
+export const SL_IID_GOT = Object.freeze({
+  SL_IID_ENGINE: 0x38dc68,
+  SL_IID_ANDROIDSIMPLEBUFFERQUEUE: 0x38dc70,
+  SL_IID_PLAY: 0x38dc78,
+});
+
+export const SL_IID_KEYS = Object.freeze([
+  "SL_IID_ENGINE", "SL_IID_PLAY", "SL_IID_ANDROIDSIMPLEBUFFERQUEUE",
+]);
+
+const big = (v) => {
+  try { return BigInt(v === undefined || v === null ? 0 : v); }
+  catch { return 0n; }
+};
+const U64 = (v) => BigInt.asUintN(64, big(v));
+const ADDR = (v) => {
+  const n = Number(U64(v));
+  if (!Number.isSafeInteger(n) || n < 0) {
+    throw new RangeError(`guest address out of range: ${String(v)}`);
+  }
+  return n;
+};
+
+/** Normalise an interface-ID key: accept ENGINE / SL_IID_ENGINE / BQ. */
+function iidKey(name) {
+  let k = String(name || "");
+  if (k.startsWith("SL_IID_")) k = k.slice(7);
+  if (k === "BQ" || k === "ANDROID_SIMPLE_BUFFER_QUEUE") {
+    k = "ANDROIDSIMPLEBUFFERQUEUE";
+  }
+  return "SL_IID_" + k;
+}
+
+/**
+ * Install the silent object model.
+ *
+ * @param {object} opts
+ * @param {object} opts.engine Unicorn-like engine (mem_read/mem_write/reg_*)
+ * @param {(n:number)=>number|bigint} opts.alloc guest allocator
+ * @param {(addr:number)=>void} [opts.free] used by dispose() only
+ * @param {(name:string, fn:Function)=>*} opts.register host handler registry
+ * @param {(name:string, fn:Function)=>number|bigint} opts.bindTarget returns a
+ *        unique guest callable address for a method; the caller wires it into
+ *        the host_call dispatcher
+ * @param {object} opts.interfaceIds SL_IID_* -> UUID pointer (already written
+ *        into guest memory by the scene runtime)
+ * @param {object} [opts.gotSlots] override SL_IID_GOT lookup slots
+ * @param {(entry:object)=>void} [opts.onEvent] observability hook
+ * @returns {object} install handle (vtables, cells, targets, stats, dispatch)
+ */
+export function installSceneOpenSL({
+  engine, alloc, free, register, bindTarget, interfaceIds,
+  gotSlots, onEvent,
+} = {}) {
+  if (!engine || typeof engine.mem_write !== "function" ||
+      typeof engine.mem_read !== "function" ||
+      typeof engine.reg_read_i64 !== "function") {
+    throw new TypeError("installSceneOpenSL needs a Unicorn-like engine");
+  }
+  if (typeof alloc !== "function" || typeof register !== "function" ||
+      typeof bindTarget !== "function") {
+    throw new TypeError("installSceneOpenSL needs alloc, register and bindTarget");
+  }
+  if (!interfaceIds || typeof interfaceIds !== "object") {
+    throw new TypeError("installSceneOpenSL needs interfaceIds (SL_IID_* -> UUID pointer)");
+  }
+  const freeFn = typeof free === "function" ? free : null;
+  const slots = { ...SL_IID_GOT, ...(gotSlots || {}) };
+  const event = (type, detail) => {
+    if (typeof onEvent === "function") onEvent({ type, ...detail });
+  };
+
+  // ---- interface IDs: exact pointer identities only ------------------------
+  const ids = Object.create(null);
+  const seen = new Set();
+  for (const [rawName, rawValue] of Object.entries(interfaceIds)) {
+    const name = iidKey(rawName);
+    if (!SL_IID_KEYS.includes(name)) continue; // extra IDs are simply unsupported
+    const uuid = U64(rawValue);
+    if (!uuid) throw new TypeError(`${name} must be a non-zero UUID pointer`);
+    if (seen.has(name)) throw new TypeError(`duplicate ${name}`);
+    seen.add(name);
+    // Native iid_is() also accepts &sl_iid_*_var.  scene_runtime stores that
+    // address in the GOT; recover it by one dereference and require the value
+    // to match the UUID pointer exactly (no guessing / no near matches).
+    let varAddr = null;
+    const got = slots[name];
+    if (got) {
+      try {
+        const g = engine.mem_read(ADDR(got), 8);
+        if (g && g.length === 8) {
+          const candidate = U64(new DataView(g.buffer, g.byteOffset, 8).getBigUint64(0, true));
+          if (candidate) {
+            const v = engine.mem_read(ADDR(candidate), 8);
+            if (v && v.length === 8 &&
+                U64(new DataView(v.buffer, v.byteOffset, 8).getBigUint64(0, true)) === uuid) {
+              varAddr = candidate;
+            }
+          }
+        }
+      } catch { /* engine may be a minimal fake: UUID pointer alone still works */ }
+    }
+    ids[name] = { uuid, varAddr };
+  }
+  for (const name of SL_IID_KEYS) {
+    if (!ids[name]) throw new TypeError(`installSceneOpenSL missing ${name}`);
+  }
+  const iidIs = (iid, name) => {
+    const rec = ids[name];
+    const a = U64(iid);
+    return a === rec.uuid || (rec.varAddr !== null && a === rec.varAddr);
+  };
+
+  // ---- guest memory helpers ------------------------------------------------
+  const allocations = new Set();
+  function allocate(size) {
+    const p = ADDR(alloc(Math.max(1, size)));
+    if (!p) throw new Error("OpenSL guest allocation returned NULL");
+    allocations.add(p);
+    return p;
+  }
+  function put64(addr, value) {
+    const b = new Uint8Array(8);
+    new DataView(b.buffer).setBigUint64(0, U64(value), true);
+    engine.mem_write(Number(addr), b);
+  }
+  function put32(addr, value) {
+    const b = new Uint8Array(4);
+    new DataView(b.buffer).setUint32(0, Number(BigInt.asUintN(32, big(value))), true);
+    engine.mem_write(Number(addr), b);
+  }
+  const argsOf = (e) => Array.from({ length: 8 }, (_, i) => U64(e.reg_read_i64(i)));
+
+  // ---- object table (C layout mirrored into guest memory) ------------------
+  // sl_obj: vtbl @0, state @8, kind @0xc.
+  // sl_player: base(16), play_cell @0x10, bq_cell @0x18, play_state @0x20,
+  //   bq_count @0x24, bq_index @0x28, pad @0x2c, play_cb @0x30, play_ctx @0x38,
+  //   bq_cb @0x40, bq_ctx @0x48.
+  const OBJ_SIZE = 0x10;
+  const PLAYER_SIZE = 0x50;
+  const CELL_SIZE = 8;
+  const objects = new Map();   // guest addr -> record
+  const cells = new Map();     // guest addr (cell) -> { kind, owner, vtbl }
+  const targets = new Map();   // method name -> guest address
+  const byAddress = new Map(); // guest address -> { name, fn }
+  const handlers = new Map();  // method name -> fn
+  const stats = {
+    createEngine: 0, createMix: 0, createPlayer: 0,
+    interfacesGranted: 0, interfacesRejected: 0, unsupported: 0,
+    realize: 0, destroy: 0, enqueues: 0, clears: 0,
+    callbacksRegistered: 0, callbacksFired: 0, // never incremented: silent model
+    playStateWrites: 0,
+  };
+
+  function objectOf(self) { return objects.get(U64(self)) || null; }
+  function cellOf(self) { return cells.get(U64(self)) || null; }
+
+  function newObject(kind, vtbl, state = SL_OBJECT_STATE.UNREALIZED) {
+    const addr = allocate(kind === SL_KIND.PLAYER ? PLAYER_SIZE : OBJ_SIZE);
+    const rec = {
+      addr, kind, state, vtbl, playCell: 0, bqCell: 0,
+      playState: SL_PLAYSTATE.STOPPED, bqCount: 0, bqIndex: 0,
+      playCb: 0n, playCtx: 0n, bqCb: 0n, bqCtx: 0n, destroyed: false,
+    };
+    objects.set(U64(addr), rec);
+    put64(addr + 0x00, vtbl);
+    put32(addr + 0x08, state);
+    put32(addr + 0x0c, kind);
+    if (kind === SL_KIND.PLAYER) {
+      put32(addr + 0x20, rec.playState);
+      put32(addr + 0x24, 0);
+      put32(addr + 0x28, 0);
+    }
+    return rec;
+  }
+
+  function newCell(kind, owner, vtbl) {
+    const addr = allocate(CELL_SIZE);
+    cells.set(U64(addr), { kind, owner, vtbl });
+    put64(addr, vtbl); // guest loads the interface vtable with ldr xN,[cell]
+    return addr;
+  }
+
+  // ---- SLObjectItf methods -------------------------------------------------
+  function obj_Realize(e) {
+    const a = argsOf(e);
+    const o = objectOf(a[0]);
+    if (o) { o.state = SL_OBJECT_STATE.REALIZED; put32(o.addr + 8, o.state); }
+    stats.realize++;
+    event("Realize", { kind: o?.kind ?? 0 });
+    return SL_RESULT.SUCCESS;
+  }
+  function obj_Resume() { return SL_RESULT.SUCCESS; }
+  function obj_GetState(e) {
+    const a = argsOf(e);
+    const o = objectOf(a[0]);
+    if (a[1]) put32(a[1], o ? o.state : SL_OBJECT_STATE.UNREALIZED);
+    return SL_RESULT.SUCCESS;
+  }
+  function obj_GetInterface(e) {
+    const a = argsOf(e);
+    const [self, iid, out] = a;
+    if (!out) return SL_RESULT.PARAMETER_INVALID;
+    const o = objectOf(self);
+    if (o && o.kind === SL_KIND.ENGINE && iidIs(iid, "SL_IID_ENGINE")) {
+      put64(out, engineCell);
+      stats.interfacesGranted++;
+      event("GetInterface", { kind: o.kind, iid: "ENGINE" });
+      return SL_RESULT.SUCCESS;
+    }
+    if (o && o.kind === SL_KIND.PLAYER) {
+      if (iidIs(iid, "SL_IID_PLAY")) {
+        put64(out, o.playCell);
+        stats.interfacesGranted++;
+        event("GetInterface", { kind: o.kind, iid: "PLAY" });
+        return SL_RESULT.SUCCESS;
+      }
+      if (iidIs(iid, "SL_IID_ANDROIDSIMPLEBUFFERQUEUE")) {
+        put64(out, o.bqCell);
+        stats.interfacesGranted++;
+        event("GetInterface", { kind: o.kind, iid: "ANDROIDSIMPLEBUFFERQUEUE" });
+        return SL_RESULT.SUCCESS;
+      }
+    }
+    // No fake success for an unknown IID or the wrong object kind.
+    put64(out, 0n);
+    stats.interfacesRejected++;
+    event("GetInterface", { kind: o?.kind ?? 0, iid: "0x" + iid.toString(16), result: "unsupported" });
+    return SL_RESULT.FEATURE_UNSUPPORTED;
+  }
+  function obj_RegisterCallback() { return SL_RESULT.SUCCESS; }
+  function obj_AbortAsyncOperation() { return SL_RESULT.SUCCESS; }
+  function obj_Destroy(e) {
+    const a = argsOf(e);
+    const o = objectOf(a[0]);
+    if (o) {
+      o.state = 0;         // native leaks the allocation across guest threads
+      o.destroyed = true;  // bookkeeping only; stale calls still behave natively
+      put32(o.addr + 8, 0);
+    }
+    stats.destroy++;
+    event("Destroy", { kind: o?.kind ?? 0 });
+    return SL_RESULT.SUCCESS;
+  }
+  function obj_SetPriority() { return SL_RESULT.SUCCESS; }
+  function obj_GetPriority(e) {
+    const a = argsOf(e);
+    if (a[1]) put32(a[1], 0);
+    if (a[2]) put32(a[2], 0);
+    return SL_RESULT.SUCCESS;
+  }
+  function obj_SetLossOfControlInterfaces() { return SL_RESULT.SUCCESS; }
+
+  const OBJECT_METHODS = [
+    ["Realize", obj_Realize], ["Resume", obj_Resume],
+    ["GetState", obj_GetState], ["GetInterface", obj_GetInterface],
+    ["RegisterCallback", obj_RegisterCallback],
+    ["AbortAsyncOperation", obj_AbortAsyncOperation],
+    ["Destroy", obj_Destroy], ["SetPriority", obj_SetPriority],
+    ["GetPriority", obj_GetPriority],
+    ["SetLossOfControlInterfaces", obj_SetLossOfControlInterfaces],
+  ];
+
+  // ---- SLEngineItf methods -------------------------------------------------
+  function engUnsupported(e) {
+    const a = argsOf(e);
+    if (a[1]) put64(a[1], 0n);
+    stats.unsupported++;
+    return SL_RESULT.FEATURE_UNSUPPORTED;
+  }
+  function eng_CreateAudioPlayer(e) {
+    const a = argsOf(e);
+    const pPlayer = a[1];
+    if (!pPlayer) return SL_RESULT.PARAMETER_INVALID;
+    let p;
+    try { p = newObject(SL_KIND.PLAYER, objectVtbl); }
+    catch { return SL_RESULT.MEMORY_FAILURE; }
+    p.playCell = newCell("play", p.addr, playVtbl);
+    p.bqCell = newCell("bq", p.addr, bqVtbl);
+    put64(p.addr + 0x10, p.playCell);
+    put64(p.addr + 0x18, p.bqCell);
+    put64(pPlayer, p.addr);
+    stats.createPlayer++;
+    event("CreateAudioPlayer", { addr: p.addr });
+    return SL_RESULT.SUCCESS;
+  }
+  function eng_CreateOutputMix(e) {
+    const a = argsOf(e);
+    const pMix = a[1];
+    if (!pMix) return SL_RESULT.PARAMETER_INVALID;
+    let m;
+    try { m = newObject(SL_KIND.MIX, objectVtbl); }
+    catch { return SL_RESULT.MEMORY_FAILURE; }
+    put64(pMix, m.addr);
+    stats.createMix++;
+    event("CreateOutputMix", { addr: m.addr });
+    return SL_RESULT.SUCCESS;
+  }
+  function eng_QueryNumSupportedInterfaces(e) {
+    const a = argsOf(e);
+    if (a[1]) put32(a[1], 3);
+    return SL_RESULT.SUCCESS;
+  }
+  function eng_QuerySupportedInterfaces(e) {
+    const a = argsOf(e);
+    if (!a[2] || a[1] >= 3n) return SL_RESULT.PARAMETER_INVALID;
+    const order = ["SL_IID_ENGINE", "SL_IID_PLAY", "SL_IID_ANDROIDSIMPLEBUFFERQUEUE"];
+    put64(a[2], ids[order[Number(a[1])]].uuid);
+    return SL_RESULT.SUCCESS;
+  }
+  const ENGINE_METHODS = [
+    ["CreateLEDDevice", engUnsupported],
+    ["CreateVibraDevice", engUnsupported],
+    ["CreateAudioPlayer", eng_CreateAudioPlayer],
+    ["CreateAudioRecorder", engUnsupported],
+    ["CreateMidiPlayer", engUnsupported],
+    ["CreateListener", engUnsupported],
+    ["Create3DGroup", engUnsupported],
+    ["CreateOutputMix", eng_CreateOutputMix],
+    ["CreateMetadataExtractor", engUnsupported],
+    ["CreateExtensionObject", engUnsupported],
+    ["QueryNumSupportedInterfaces", eng_QueryNumSupportedInterfaces],
+    ["QuerySupportedInterfaces", eng_QuerySupportedInterfaces],
+    ["QueryNumSupportedExtensions", engUnsupported],
+  ];
+
+  // ---- SLPlayItf methods ---------------------------------------------------
+  function playerFromCell(self) {
+    const c = cellOf(self);
+    return c ? objects.get(U64(c.owner)) || null : null;
+  }
+  function play_SetPlayState(e) {
+    const a = argsOf(e);
+    const p = playerFromCell(a[0]);
+    if (p) { p.playState = a[1]; put32(p.addr + 0x20, Number(a[1])); }
+    stats.playStateWrites++;
+    event("SetPlayState", { state: String(a[1]) });
+    return SL_RESULT.SUCCESS;
+  }
+  function play_GetPlayState(e) {
+    const a = argsOf(e);
+    const p = playerFromCell(a[0]);
+    if (a[1]) put32(a[1], p ? p.playState : SL_PLAYSTATE.STOPPED);
+    return SL_RESULT.SUCCESS;
+  }
+  function play_GetDuration(e) {
+    const a = argsOf(e);
+    if (a[1]) put32(a[1], SL_TIME_UNKNOWN);
+    return SL_RESULT.SUCCESS;
+  }
+  function play_GetPosition(e) {
+    const a = argsOf(e);
+    if (a[1]) put32(a[1], 0);
+    return SL_RESULT.SUCCESS;
+  }
+  function play_RegisterCallback(e) {
+    const a = argsOf(e);
+    const p = playerFromCell(a[0]);
+    if (p) {
+      p.playCb = a[1]; p.playCtx = a[2];
+      put64(p.addr + 0x30, a[1]); put64(p.addr + 0x38, a[2]);
+    }
+    stats.callbacksRegistered++; // stored, never invoked
+    event("PlayRegisterCallback", { cb: "0x" + a[1].toString(16) });
+    return SL_RESULT.SUCCESS;
+  }
+  function play_SetCallbackEventsMask() { return SL_RESULT.SUCCESS; }
+  function play_GetCallbackEventsMask(e) {
+    const a = argsOf(e);
+    if (a[1]) put32(a[1], 0);
+    return SL_RESULT.SUCCESS;
+  }
+  function play_SetMarkerPosition() { return SL_RESULT.SUCCESS; }
+  function play_ClearMarkerPosition() { return SL_RESULT.SUCCESS; }
+  function play_GetMarkerPosition(e) {
+    const a = argsOf(e);
+    if (a[1]) put32(a[1], 0);
+    return SL_RESULT.SUCCESS;
+  }
+  function play_SetPositionUpdatePeriod() { return SL_RESULT.SUCCESS; }
+  function play_GetPositionUpdatePeriod(e) {
+    const a = argsOf(e);
+    if (a[1]) put32(a[1], 1000);
+    return SL_RESULT.SUCCESS;
+  }
+  function play_SetPosition() { return SL_RESULT.SUCCESS; }
+  const PLAY_METHODS = [
+    ["SetPlayState", play_SetPlayState], ["GetPlayState", play_GetPlayState],
+    ["GetDuration", play_GetDuration], ["GetPosition", play_GetPosition],
+    ["RegisterCallback", play_RegisterCallback],
+    ["SetCallbackEventsMask", play_SetCallbackEventsMask],
+    ["GetCallbackEventsMask", play_GetCallbackEventsMask],
+    ["SetMarkerPosition", play_SetMarkerPosition],
+    ["ClearMarkerPosition", play_ClearMarkerPosition],
+    ["GetMarkerPosition", play_GetMarkerPosition],
+    ["SetPositionUpdatePeriod", play_SetPositionUpdatePeriod],
+    ["GetPositionUpdatePeriod", play_GetPositionUpdatePeriod],
+    ["SetPosition", play_SetPosition],
+    ["SetPositionPad", play_SetPosition], // 1.1 pad slot, same as native
+  ];
+
+  // ---- SLAndroidSimpleBufferQueueItf methods -------------------------------
+  function bq_Enqueue(e) {
+    const a = argsOf(e);
+    const p = playerFromCell(a[0]);
+    if (p) { p.bqCount++; put32(p.addr + 0x24, p.bqCount); }
+    stats.enqueues++;
+    event("Enqueue", { bytes: String(a[2]) }); // buf at a[1] is intentionally ignored
+    return SL_RESULT.SUCCESS;                   // no callback: silent sink
+  }
+  function bq_Clear(e) {
+    const a = argsOf(e);
+    const p = playerFromCell(a[0]);
+    if (p) { p.bqCount = 0; put32(p.addr + 0x24, 0); }
+    stats.clears++;
+    return SL_RESULT.SUCCESS;
+  }
+  function bq_GetState(e) {
+    const a = argsOf(e);
+    const p = playerFromCell(a[0]);
+    if (a[1]) {
+      put32(a[1], p ? p.bqCount : 0);
+      put32(a[1] + 4n, p ? p.bqIndex : 0);
+    }
+    return SL_RESULT.SUCCESS;
+  }
+  function bq_RegisterCallback(e) {
+    const a = argsOf(e);
+    const p = playerFromCell(a[0]);
+    if (p) {
+      p.bqCb = a[1]; p.bqCtx = a[2];
+      put64(p.addr + 0x40, a[1]); put64(p.addr + 0x48, a[2]);
+    }
+    stats.callbacksRegistered++;
+    event("BQRegisterCallback", { cb: "0x" + a[1].toString(16), ctx: "0x" + a[2].toString(16) });
+    return SL_RESULT.SUCCESS;
+  }
+  const BQ_METHODS = [
+    ["Enqueue", bq_Enqueue], ["Clear", bq_Clear],
+    ["GetState", bq_GetState], ["RegisterCallback", bq_RegisterCallback],
+  ];
+
+  // ---- build guest vtables (slots are bindTarget addresses, at native offsets)
+  function buildVtbl(label, methods) {
+    const addr = allocate(methods.length * 8);
+    methods.forEach(([method, fn], index) => {
+      const name = `${label}.${method}`;
+      const target = ADDR(bindTarget(name, fn));
+      if (!target) throw new Error(`bindTarget returned NULL for ${name}`);
+      const prev = byAddress.get(target);
+      if (prev && prev.name !== name) {
+        throw new Error(`bindTarget reused address 0x${target.toString(16)} for ${prev.name} and ${name}`);
+      }
+      byAddress.set(target, { name, fn });
+      targets.set(name, target);
+      handlers.set(name, fn);
+      register(name, fn); // name-based dispatch is a convenience, not the namespace
+      put64(addr + index * 8, target);
+    });
+    return addr;
+  }
+
+  const objectVtbl = buildVtbl("SLObjectItf", OBJECT_METHODS);
+  const engineVtbl = buildVtbl("SLEngineItf", ENGINE_METHODS);
+  const playVtbl = buildVtbl("SLPlayItf", PLAY_METHODS);
+  const bqVtbl = buildVtbl("SLAndroidSimpleBufferQueueItf", BQ_METHODS);
+
+  const engineObject = newObject(SL_KIND.ENGINE, objectVtbl, SL_OBJECT_STATE.REALIZED);
+  const engineCell = newCell("engine", engineObject.addr, engineVtbl);
+
+  // ---- slCreateEngine: the only imported OpenSL symbol ----------------------
+  function slCreateEngine(e) {
+    const a = argsOf(e);
+    if (!a[0]) return SL_RESULT.PARAMETER_INVALID;
+    put64(a[0], engineObject.addr);
+    stats.createEngine++;
+    event("slCreateEngine", { engine: "0x" + engineObject.addr.toString(16) });
+    return SL_RESULT.SUCCESS;
+  }
+  register("slCreateEngine", slCreateEngine);
+  handlers.set("slCreateEngine", slCreateEngine);
+
+  /** Optional direct dispatch for a bindTarget address (tests / hosts that do
+   *  not have a PLT map).  Production should route through host_call. */
+  function dispatch(addr, e = engine) {
+    const rec = byAddress.get(U64(addr));
+    return rec ? rec.fn(e) : undefined;
+  }
+
+  function dispose() {
+    if (!freeFn) return false;
+    for (const p of allocations) {
+      try { freeFn(p); } catch { /* teardown is best-effort */ }
+    }
+    allocations.clear();
+    return true;
+  }
+
+  function describe() {
+    const at = (v) => "0x" + Number(U64(v)).toString(16);
+    return [
+      "silent OpenSL ES 1.0 object model (port/src/opensles_shim.c semantics)",
+      `  slCreateEngine -> ${at(engineObject.addr)} (state REALIZED)`,
+      `  object vtbl ${at(objectVtbl)} engine vtbl ${at(engineVtbl)}`,
+      `  play vtbl ${at(playVtbl)} bq vtbl ${at(bqVtbl)}`,
+      `  ${targets.size} guest callable methods via bindTarget; callbacks never fire`,
+      ...SL_IID_KEYS.map((k) => `  ${k}: uuid ${at(ids[k].uuid)} var ${ids[k].varAddr === null ? "-" : at(ids[k].varAddr)}`),
+    ].join("\n");
+  }
+
+  return {
+    installed: true,
+    engine: engineObject.addr,
+    engineCell,
+    vtables: Object.freeze({
+      object: objectVtbl, engine: engineVtbl, play: playVtbl, bq: bqVtbl,
+    }),
+    stats, interfaceIds: ids, targets, byAddress, handlers,
+    slCreateEngine, dispatch, dispose, describe,
+  };
+}
+
+export default installSceneOpenSL;

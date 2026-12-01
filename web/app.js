@@ -115,9 +115,30 @@ class PaybackWebApp {
     this.canvas.addEventListener("pointerdown", (e) => this.handlePointer(e, "down"));
     this.canvas.addEventListener("pointermove", (e) => this.handlePointer(e, "move"));
     this.canvas.addEventListener("pointerup", (e) => this.handlePointer(e, "up"));
+    this.canvas.addEventListener("pointercancel", (e) => this.handlePointer(e, "cancel"));
 
     window.addEventListener("keydown", (e) => this.handleKey(e, true));
     window.addEventListener("keyup", (e) => this.handleKey(e, false));
+
+    // Without this, a key or pointer held when focus is lost stays latched in
+    // the input bridge forever. The worker's CANCEL_INPUT calls cancelAll(),
+    // which releases every tracked pointer and synthesizes key-ups.
+    window.addEventListener("blur", () => this.cancelInput());
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) this.cancelInput();
+    });
+    window.addEventListener("resize", () => this.sendResize());
+  }
+
+  cancelInput() {
+    if (this.worker) this.worker.postMessage({ type: "CANCEL_INPUT" });
+  }
+
+  sendResize() {
+    if (this.worker) {
+      this.worker.postMessage({ type: "RESIZE",
+        payload: { width: this.canvas.width, height: this.canvas.height } });
+    }
   }
 
   handlePointer(e, type) {

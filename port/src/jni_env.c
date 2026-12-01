@@ -105,31 +105,34 @@ void *pb_jni_native(const char *name)
 
 /* ---- input event state -------------------------------------------------
  * The GameActivity helpers convert a Java MotionEvent/KeyEvent into their
- * internal structs by calling these getters through the JNI env.  There is
- * only ever one event in flight, so a small global is enough. */
+ * internal structs by calling these getters through the JNI env. The input
+ * producer serializes conversion, including scripted input. */
 static struct {
-    int       action;
-    float     x, y;
+    int action, count;
+    pb_input_contact contacts[PB_INPUT_MAX_CONTACTS];
     long long event_ms, down_ms;
-    int       key_code, key_scan, key_repeat, key_flags, key_unicode;
-} g_ev;
+} g_motion;
+static struct {
+    int action, code;
+    long long event_ms, down_ms;
+} g_key;
 
-void pb_jni_set_motion(int action, float x, float y, long long event_ms, long long down_ms)
+void pb_jni_set_motion(int action, int count, const pb_input_contact *contacts,
+                       long long event_ms, long long down_ms)
 {
-    g_ev.action = action;
-    g_ev.x = x;
-    g_ev.y = y;
-    g_ev.event_ms = event_ms;
-    g_ev.down_ms = down_ms;
+    g_motion.action = action;
+    g_motion.count = count;
+    memcpy(g_motion.contacts, contacts, (size_t)count * sizeof(*contacts));
+    g_motion.event_ms = event_ms;
+    g_motion.down_ms = down_ms;
 }
 
-void pb_jni_set_key(int code, int unicode, int repeat, int flags)
+void pb_jni_set_key(int action, int code, long long event_ms, long long down_ms)
 {
-    g_ev.key_code = code;
-    g_ev.key_unicode = unicode;
-    g_ev.key_repeat = repeat;
-    g_ev.key_flags = flags;
-    g_ev.key_scan = 0;
+    g_key.action = action;
+    g_key.code = code;
+    g_key.event_ms = event_ms;
+    g_key.down_ms = down_ms;
 }
 
 /* Method/field IDs are stable in real JNI: GetMethodID returns the same id
@@ -466,13 +469,17 @@ static uint64_t j_prim(void *e, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
      * structs through these getters.  Dispatch by name on the fake event. */
     if (m && m->kind == K_ID && strstr(m->cls, "MotionEvent")) {
         const char *n = m->name;
-        if (!strcmp(n, "getAction"))                          return (uint64_t)(uint32_t)g_ev.action;
-        if (!strcmp(n, "getPointerCount"))                    return 1;
-        if (!strcmp(n, "getPointerId") || !strcmp(n, "getActionIndex")) return 0;
+        if (!strcmp(n, "getAction")) return (uint32_t)g_motion.action;
+        if (!strcmp(n, "getPointerCount")) return (uint32_t)g_motion.count;
+        if (!strcmp(n, "getActionIndex")) return (g_motion.action >> 8) & 0xff;
+        if (!strcmp(n, "getPointerId")) {
+            uint32_t index = (uint32_t)c;
+            return index < (uint32_t)g_motion.count ? (uint32_t)g_motion.contacts[index].id : 0;
+        }
         if (!strcmp(n, "getHistorySize"))                     return 0;
         if (!strcmp(n, "getEventTime") || !strcmp(n, "getHistoricalEventTime"))
-            return (uint64_t)g_ev.event_ms;
-        if (!strcmp(n, "getDownTime"))                        return (uint64_t)g_ev.down_ms;
+            return (uint64_t)g_motion.event_ms;
+        if (!strcmp(n, "getDownTime"))                        return (uint64_t)g_motion.down_ms;
         if (!strcmp(n, "getDeviceId"))                        return 0;
         if (!strcmp(n, "getSource"))                          return 0x1002; /* touchscreen */
         if (!strcmp(n, "getMetaState") || !strcmp(n, "getButtonState") ||
@@ -483,15 +490,10 @@ static uint64_t j_prim(void *e, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
     }
     if (m && m->kind == K_ID && strstr(m->cls, "KeyEvent")) {
         const char *n = m->name;
-        if (!strcmp(n, "getKeyCode"))      return (uint64_t)(uint32_t)g_ev.key_code;
-        if (!strcmp(n, "getScanCode"))     return (uint64_t)(uint32_t)g_ev.key_scan;
-        if (!strcmp(n, "getUnicodeChar"))  return (uint64_t)(uint32_t)g_ev.key_unicode;
-        if (!strcmp(n, "getRepeatCount"))  return (uint64_t)(uint32_t)g_ev.key_repeat;
-        if (!strcmp(n, "getFlags"))        return (uint64_t)(uint32_t)g_ev.key_flags;
-        if (!strcmp(n, "getMetaState") || !strcmp(n, "getModifiers") ||
-            !strcmp(n, "getDeviceId") || !strcmp(n, "getActionButton")) return 0;
-        if (!strcmp(n, "getEventTime"))    return (uint64_t)g_ev.event_ms;
-        if (!strcmp(n, "getDownTime"))     return (uint64_t)g_ev.down_ms;
+        if (!strcmp(n, "getAction"))       return (uint32_t)g_key.action;
+        if (!strcmp(n, "getKeyCode"))      return (uint32_t)g_key.code;
+        if (!strcmp(n, "getEventTime"))    return (uint64_t)g_key.event_ms;
+        if (!strcmp(n, "getDownTime"))     return (uint64_t)g_key.down_ms;
         if (!strcmp(n, "getSource"))       return 0x101; /* KEYBOARD */
         return 0;
     }
@@ -555,10 +557,16 @@ static float j_float_impl(uint64_t id, uint64_t a1, uint64_t a2)
     jref *m = deref(id);
     const char *nm = (m && m->kind == K_ID) ? m->name : "";
     if (m && m->kind == K_ID && strstr(m->cls, "MotionEvent")) {
-        if (!strcmp(nm, "getX") || !strcmp(nm, "getRawX")) return g_ev.x;
-        if (!strcmp(nm, "getY") || !strcmp(nm, "getRawY")) return g_ev.y;
-        if (!strcmp(nm, "getAxisValue") || !strcmp(nm, "getHistoricalAxisValue"))
-            return ((int)(a1 & 0xff) == 1) ? g_ev.y : g_ev.x;   /* AXIS_Y = 1 */
+        uint32_t index = m->sig[1] == ')' ? 0 : (uint32_t)a1;
+        if (!strcmp(nm, "getX") || !strcmp(nm, "getRawX"))
+            return index < (uint32_t)g_motion.count ? g_motion.contacts[index].x : 0.0f;
+        if (!strcmp(nm, "getY") || !strcmp(nm, "getRawY"))
+            return index < (uint32_t)g_motion.count ? g_motion.contacts[index].y : 0.0f;
+        if (!strcmp(nm, "getAxisValue") || !strcmp(nm, "getHistoricalAxisValue")) {
+            index = (uint32_t)a2;
+            if (index >= (uint32_t)g_motion.count) return 0.0f;
+            return (uint32_t)a1 == 1 ? g_motion.contacts[index].y : g_motion.contacts[index].x;
+        }
         if (!strcmp(nm, "getXPrecision") || !strcmp(nm, "getYPrecision") ||
             !strcmp(nm, "getPressure") || !strcmp(nm, "getSize") ||
             !strcmp(nm, "getTouchMajor") || !strcmp(nm, "getTouchMinor")) return 1.0f;
@@ -580,23 +588,32 @@ static float j_float_call(void *e, uint64_t obj, uint64_t id, uint64_t a1, uint6
     return j_float_impl(id, a1, a2);
 }
 
-/* CallFloatMethodV: the arguments live in a guest AAPCS64 va_list
- * ({stack, gr_top, vr_top, gr_offs, vr_offs}) pointed to by the 4th arg.
- * GameActivity uses this form for getAxisValue(axis, pointerIndex). */
+/* JNI's V variants receive an AAPCS64 va_list in x3. Integer arguments
+ * start in the general-register save area, then spill to the stack. */
+static uint64_t jni_va_int(uint64_t va, int index)
+{
+    if (!va) return 0;
+    const uint8_t *p = (const uint8_t *)(uintptr_t)va;
+    int32_t offset = *(const int32_t *)(p + 24);
+    int32_t gr_offset = (offset < 0 ? offset : 0) + index * 8;
+    uint64_t base = *(const uint64_t *)(p + (gr_offset < 0 ? 8 : 0));
+    return base ? *(const uint64_t *)(uintptr_t)(base + gr_offset) : 0;
+}
+
+static uint64_t j_call_int_v(void *e, uint64_t obj, uint64_t id, uint64_t va,
+                             uint64_t d, uint64_t f)
+{
+    jref *m = deref(id);
+    if (m && m->kind == K_ID && strstr(m->cls, "MotionEvent") &&
+        !strcmp(m->name, "getPointerId"))
+        return j_prim(e, obj, id, jni_va_int(va, 0), d, f);
+    return j_prim(e, obj, id, va, d, f);
+}
+
 static float j_float_call_v(void *e, uint64_t obj, uint64_t id, uint64_t va)
 {
     (void)e; (void)obj;
-    uint64_t a1 = 0, a2 = 0;
-    if (va) {
-        const uint8_t *p = (const uint8_t *)(uintptr_t)va;
-        uint64_t gr_top = *(const uint64_t *)(p + 8);
-        int32_t gr_offs = *(const int32_t *)(p + 24);
-        if (gr_top && gr_offs < 0) {
-            a1 = *(const uint64_t *)(gr_top + gr_offs);
-            a2 = *(const uint64_t *)(gr_top + gr_offs + 8);
-        }
-    }
-    return j_float_impl(id, a1, a2);
+    return j_float_impl(id, jni_va_int(va, 0), jni_va_int(va, 1));
 }
 
 static uint64_t j_GetJavaVM(void *e, uint64_t *out)
@@ -757,7 +774,7 @@ void pb_jni_init(void)
     env_table[SLOT_CallShortMethodV] = (void *)j_prim;
     env_table[SLOT_CallShortMethodA] = (void *)j_prim;
     env_table[SLOT_CallIntMethod] = (void *)j_prim;
-    env_table[SLOT_CallIntMethodV] = (void *)j_prim;
+    env_table[SLOT_CallIntMethodV] = (void *)j_call_int_v;
     env_table[SLOT_CallIntMethodA] = (void *)j_prim;
     env_table[SLOT_CallLongMethod] = (void *)j_prim;
     env_table[SLOT_CallLongMethodV] = (void *)j_prim;

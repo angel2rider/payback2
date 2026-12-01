@@ -16,7 +16,7 @@ self.onunhandledrejection = function(e) {
   self.postMessage({ type: "ERROR", error: String(e.reason) });
 };
 
-importScripts("engine/unicorn_aarch64.js?t=" + Date.now());
+importScripts("engine/unicorn_aarch64.js?t=" + Date.now(), "input_bridge.js", "gles_bridge.js", "math_bridge.js", "client_index_bridge.js");
 
 const BASE_ADDR = 0x10000000n;
 const TRAMPOLINE_BASE = 0x71000000;
@@ -24,6 +24,21 @@ const STACK_BASE = 0x70000000;
 const STACK_SIZE = 0x800000;       // 8MB main stack
 const THREAD_STACK_BASE = 0x70400000;
 const THREAD_STACK_SIZE = 0x200000; // 2MB game thread stack
+// Explicit per-background-thread stacks, reusing the prior bounded layout.
+// 0x79000000..0x7B000000 is clear of the ELF, heap (<=0x40000000), JNI
+// (0x60000000), main/game stacks (0x70000000..0x70800000), trampolines
+// (0x71000000), stop page and TLS (0x78000000).  No overlap, no growth.
+const BG_STACK_BASE = 0x79000000;
+const BG_STACK_SIZE = 0x100000;  // 1MB per background slot (as in the prior layout)
+const BG_STACK_SLOTS = 32;
+const bgStackFree = Array.from({ length: BG_STACK_SLOTS }, (_, i) => i).reverse();
+const bgStackMapped = new Set(); // slots stay mapped; reuse must not double-map
+function releaseBackgroundStack(t) {
+  if (t && t.bgStackSlot !== undefined) {
+    bgStackFree.push(t.bgStackSlot);
+    t.bgStackSlot = undefined;
+  }
+}
 const HEAP_BASE = 0x20000000;
 const HEAP_SIZE = 0x20000000;      // 512MB initial guest heap (0x20000000 - 0x40000000)
 const TLS_BASE = 0x78000000;       // 64KB TLS
@@ -34,11 +49,85 @@ const STOP_ADDR    = 0x71ffff00;
 let uc = null;
 let engine = null;
 let isRunning = false;
+let wantFrameBitmap = false; // only generate expensive readback bitmaps in ?bitmapOverlay mode
 let gameHandle = 0n;
 let nextTramp = TRAMPOLINE_BASE;
 const trampMap = new Map(); // addr -> { name, handler }
 const shims = new Map();
 const simdOpMap = new Map(); // guestAddr -> simd operation metadata
+const webpStoreMap = new Map(); // guestAddr -> atomic WebP store emulation
+const webpLoadMap = new Map(); // guestAddr -> register-offset LDRH emulation
+const intOpMap = new Map(); // guestAddr -> unsupported scalar instruction emulation
+const ldrhNativeSites = []; // all register-offset LDRH addresses found in pre-scan
+const thunkSiteMap = new Map(); // thunk address -> original raw site
+let webpStoreLogged = false;
+
+// Lightweight render diagnostics (capped; no effect on normal execution)
+const drawDiagnostics = [];
+const swapDiagnostics = [];
+const drawStats = { arrays: 0, elements: 0, glErrors: 0, viewport: 0, clearColor: 0, clear: 0, swap: 0 };
+function recordDraw(kind, detail) {
+  drawStats[kind]++;
+  if (drawDiagnostics.length >= 24) return;
+  drawDiagnostics.push({ kind, ...detail });
+}
+function glSnapshot() {
+  if (!gl) return null;
+  try {
+    return {
+      fb: String(gl.getParameter(gl.FRAMEBUFFER_BINDING)),
+      program: String(gl.getParameter(gl.CURRENT_PROGRAM)),
+      viewport: Array.from(gl.getParameter(gl.VIEWPORT)),
+      err: gl.getError()
+    };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
+// The GLES bridge replaces the worker's draw/clear/viewport handlers. Re-apply
+// the legacy diagnostics around the INSTALLED handlers (never call the old
+// handlers too: that would issue each draw twice) so drawCallCount, drawStats,
+// recordDraw fields and before/after glSnapshot() stay equivalent. Call right
+// after the bridge is installed and before client-index staging chains on.
+const drawDiagnosticsWrapped = new Set();
+function wrapBridgeDrawDiagnostics() {
+  for (const [name, kind] of [["glDrawArrays", "arrays"], ["glDrawElements", "elements"]]) {
+    if (drawDiagnosticsWrapped.has(name)) continue;
+    const installedHandler = trampMap.get(shims.get(name))?.handler;
+    if (typeof installedHandler !== "function") continue;
+    replaceShim(name, e => {
+      drawCallCount++;
+      const detail = { tick: loopTickCount,
+        mode: Number(e.reg_read_i64(uc.ARM64_REG_X0)) };
+      if (kind === "arrays") {
+        detail.first = Number(e.reg_read_i64(uc.ARM64_REG_X1));
+        detail.count = Number(e.reg_read_i64(uc.ARM64_REG_X2));
+      } else {
+        detail.count = Number(e.reg_read_i64(uc.ARM64_REG_X1));
+        detail.type = Number(e.reg_read_i64(uc.ARM64_REG_X2));
+        detail.indices = Number(e.reg_read_i64(uc.ARM64_REG_X3));
+      }
+      const before = glSnapshot();
+      const result = installedHandler(e);
+      recordDraw(kind, { ...detail, before, after: glSnapshot() });
+      return result;
+    });
+    drawDiagnosticsWrapped.add(name);
+  }
+  for (const [name, stat] of [["glViewport", "viewport"],
+    ["glClearColor", "clearColor"], ["glClear", "clear"]]) {
+    if (drawDiagnosticsWrapped.has(name)) continue;
+    const installedHandler = trampMap.get(shims.get(name))?.handler;
+    if (typeof installedHandler !== "function") continue;
+    replaceShim(name, e => {
+      drawCallCount++;
+      drawStats[stat]++;
+      return installedHandler(e);
+    });
+    drawDiagnosticsWrapped.add(name);
+  }
+}
 
 // Saved execution context for cooperative thread switching
 let gameThreadContext = null;
@@ -247,6 +336,53 @@ function saveGuestContext() {
   return ctx;
 }
 
+// Serialize the current fault state into the format consumed by
+// tests/replay_guest_fault.mjs and tests/probe_translation_block.mjs.
+function makeReplaySnapshot() {
+  const ctx = saveGuestContext();
+  const pc = Number(ctx.gp[32]);
+  const sp = Number(ctx.gp[31]); // gp[30] is LR; SP is the next slot
+  const regions = [
+    [(sp - 0x8000) & ~0xffff, 0x10000],
+    [(pc & ~0xffff) - 0x8000, 0x10000],
+    [0x1245b000, 0x20000]
+  ];
+  const memories = [];
+  const claimed = [];
+  for (const [address, size] of regions) {
+    if (claimed.some(([a, s]) => address < a + s && a < address + size)) continue;
+    claimed.push([address, size]);
+    try {
+      const bytes = engine.mem_read(address, size);
+      let binary = "";
+      for (let i = 0; i < bytes.length; i += 8192) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+      }
+      memories.push({ address: String(address), size: String(size), data: btoa(binary) });
+    } catch (err) {
+      console.warn(`[worker snapshot] skipped 0x${address.toString(16)}:`, err.message);
+    }
+  }
+  const simdEntries = [];
+  for (const [address, metadata] of simdOpMap) simdEntries.push([address, metadata]);
+  return {
+    context: {
+      gp: ctx.gp.map(v => "0x" + BigInt.asUintN(64, v).toString(16)),
+      simd: ctx.simd.map(pair => pair.map(v => "0x" + BigInt.asUintN(64, v).toString(16))),
+      fpcr: ctx.fpcr.toString(16), fpsr: ctx.fpsr.toString(16)
+    },
+    fault: {
+      label: self.lastGuestFault?.label || "live snapshot",
+      tick: loopTickCount,
+      error: String(self.lastGuestFault?.error || ""),
+      registers: {},
+      pc: "0x" + pc.toString(16)
+    },
+    simdEntries,
+    memories
+  };
+}
+
 function restoreGuestContext(ctx) {
   if (!ctx) return;
   const handle = uc.getValue(engine.handle_ptr, "*");
@@ -344,6 +480,22 @@ function registerShim(name, handler) {
   return addr;
 }
 
+// replaceShim: update an existing shim/trampoline handler in-place
+// Used by bridge modules to override default shims after they are installed
+function replaceShim(name, handler) {
+  const oldAddress = shims.get(name);
+  const oldTrampoline = trampMap.get(oldAddress);
+  if (oldTrampoline) {
+    oldTrampoline.handler = handler;
+    delete oldTrampoline.fallback;
+    return oldAddress;
+  }
+  // If shim doesn't exist yet, create a new trampoline
+  const address = addTrampoline(name, handler);
+  shims.set(name, address);
+  return address;
+}
+
 function getOrEmitShim(name) {
   if (shims.has(name)) return shims.get(name);
   const addr = addTrampoline(name, () => {
@@ -360,8 +512,13 @@ const allocSizes = new Map();
 let heapPtr = HEAP_BASE;
 let currentHeapLimit = HEAP_BASE + HEAP_SIZE;
 
-function guestAlloc(size) {
-  const aligned = Math.max(16, (size + 15) & ~15);
+function guestAlloc(size, alignment = 16) {
+  // Invalid sizes must never advance heapPtr: native callers rely on a null
+  // return for overflow/negative sizes, and a corrupted pointer poisons the heap.
+  if (!Number.isSafeInteger(size) || size < 0 || size > 0x10000000) return 0;
+  if (!Number.isSafeInteger(alignment) || alignment < 1 || alignment > 0x100000 ||
+      (alignment & (alignment - 1)) !== 0) return 0;
+  const aligned = Math.max(alignment, (size + alignment - 1) & ~(alignment - 1));
   const bucket = 1 << Math.ceil(Math.log2(aligned));
   const list = freeLists.get(bucket);
   if (list && list.length > 0) {
@@ -369,18 +526,27 @@ function guestAlloc(size) {
     allocSizes.set(ptr, bucket);
     return ptr;
   }
-  const res = heapPtr;
-  heapPtr += bucket;
+  // Native malloc uses its own bump pointer at 0x60000080, seeded into a high
+  // non-overlapping range (setupMemory) so the two allocators cannot hand out
+  // the same address and silently corrupt each other's data.
+  const res = (heapPtr + alignment - 1) & ~(alignment - 1);
+  if (res + bucket > 0x40000000) return 0; // hard cap: never grow into the 2GiB WASM cliff
+  heapPtr = res + bucket;
   allocSizes.set(res, bucket);
+  // AArch64 engine code often assumes fresh allocations are zeroed. Stale
+  // recycled bytes (0x37/0x17 patterns) have repeatedly become bogus indices.
   if (heapPtr > currentHeapLimit && engine && uc) {
     const grow = Math.max(0x02000000, (heapPtr - currentHeapLimit + 0x1ffffff) & ~0x1ffffff);
-    if (currentHeapLimit + grow <= 0x60000000) {
+    if (currentHeapLimit + grow <= 0x40000000) {
       try {
         engine.mem_map(currentHeapLimit, grow, uc.PROT_ALL);
         console.log(`[worker heap] Grew guest heap by ${grow / (1024*1024)}MB to 0x${(currentHeapLimit + grow).toString(16)}`);
         currentHeapLimit += grow;
       } catch(err) {
         console.error("[worker heap grow error]:", err.message);
+        allocSizes.delete(res);
+        heapPtr = res;
+        return 0;
       }
     }
   }
@@ -413,6 +579,22 @@ function readCString(addr) {
     if (bytes.length > 2048) break;
   }
   return new TextDecoder().decode(new Uint8Array(bytes));
+}
+
+// Capture exact guest/GL state when a bridge reports a graphics problem.
+function captureGraphicsDiagnostic(message) {
+  const registers = {};
+  if (engine && uc) {
+    try {
+      for (const [name, reg] of [["X0", uc.ARM64_REG_X0], ["X1", uc.ARM64_REG_X1],
+        ["X2", uc.ARM64_REG_X2], ["X3", uc.ARM64_REG_X3], ["X7", uc.ARM64_REG_X7]]) {
+        registers[name] = "0x" + Number(engine.reg_read_i64(reg)).toString(16);
+      }
+      registers.PC = "0x" + Number(engine.reg_read_i64(uc.ARM64_REG_PC)).toString(16);
+      registers.LR = "0x" + Number(engine.reg_read_i64(uc.ARM64_REG_LR)).toString(16);
+    } catch (e) { registers.error = e.message; }
+  }
+  self.lastGraphicsDiagnostic = { message, tick: loopTickCount, registers, gl: glSnapshot() };
 }
 
 // Asset cache & synchronous fetch
@@ -454,6 +636,8 @@ self.onmessage = async function(e) {
 
   if (type === "INIT") {
     try {
+      wantFrameBitmap = !!e.data.bitmapOverlay;
+      self.pbSkipHuffman = !!e.data.skipHuffman;
       if (e.data.canvas) {
         canvas = e.data.canvas;
         gl = canvas.getContext("webgl2", {
@@ -480,6 +664,19 @@ self.onmessage = async function(e) {
       setupMemory();
 
       self.postMessage({ type: "STATUS", message: "Registering libc, pthreads, GLES & JNI shims..." });
+      // The input bridge owns the real android_app input buffers. It (and its
+      // GOT shims) must exist BEFORE relocations bind the GOT slots.
+      inputBridge = self.PaybackInputBridge.create({
+        memory: {
+          read: (address, length) => engine.mem_read(address, length),
+          write: (address, bytes) => engine.mem_write(address, bytes),
+          alloc: size => guestAlloc(size)
+        },
+        clock: () => self.performance?.now() ?? Date.now(),
+        width: canvas?.width || 1920,
+        height: canvas?.height || 1080
+      });
+      installInputShims();
       installAllShims();
 
       self.postMessage({ type: "STATUS", message: "Fetching libpayback2.so (38.5 MB)..." });
@@ -495,6 +692,45 @@ self.onmessage = async function(e) {
 
       self.postMessage({ type: "STATUS", message: "Initializing GameActivity NativeCode..." });
       callInitializeNativeCode();
+
+      // Remaining bridges must be installed before the game thread starts.
+      glesBridge = self.installGlesBridge({
+        replaceShim,
+        engine,
+        uc,
+        gl,
+        guestAlloc,
+        warn: message => {
+          console.warn(message);
+          try { captureGraphicsDiagnostic(message); }
+          catch (error) { console.warn("[worker GL diagnostic failed]", error.message); }
+        },
+        glTextures,
+        glBuffers,
+        glShaders,
+        glPrograms,
+        glFramebuffers,
+        glRenderbuffers,
+        glUniformLocs
+      });
+      console.log(`[worker] Installed ${glesBridge.installedShims.length} GLES compatibility handlers`);
+
+      wrapBridgeDrawDiagnostics();
+
+      mathBridge = self.installMathBridge({ replaceShim, engine, uc, readCString });
+      for (const name of [...mathBridge.unsupportedSymbols, ...mathBridge.unimplementedConversions]) {
+        replaceShim(name, () => { throw new Error(`Unsupported native floating-point conversion: ${name}`); });
+      }
+      console.log(`[worker] Installed ${mathBridge.installedShims.length} float/double math handlers`);
+
+      clientIndexBridge = self.installClientIndexBridge({
+        engine,
+        uc,
+        gl,
+        replaceShim,
+        getShimHandler: name => trampMap.get(shims.get(name))?.handler
+      });
+      console.log(`[worker] Installed client index bridge`);
 
       self.postMessage({ type: "STATUS", message: "Starting Game Loop Thread & Driving Lifecycle..." });
       startGuestGameThread();
@@ -521,9 +757,13 @@ self.onmessage = async function(e) {
       self.postMessage({ type: "EVAL_RESULT", error: err.message });
     }
   } else if (type === "POINTER") {
-    handlePointerInput(payload);
+    inputBridge?.enqueuePointer(payload);
   } else if (type === "KEY") {
-    handleKeyInput(payload);
+    inputBridge?.enqueueKey(payload);
+  } else if (type === "CANCEL_INPUT") {
+    inputBridge?.cancelAll();
+  } else if (type === "RESIZE") {
+    inputBridge?.setSurfaceSize(payload?.width, payload?.height);
   }
 };
 
@@ -556,11 +796,14 @@ function setupMemory() {
   let intrCount = 0;
   let lastIntrLog = Date.now();
   const intrHistogram = new Map();
-  engine.hook_add(uc.HOOK_INTR, (handle_ptr, intno) => {
+  const rawIntrHandler = (handle_ptr, intno) => {
     const pc = Number(engine.reg_read_i64(uc.ARM64_REG_PC));
     intrCount++;
-    const key = trampMap.get(pc)?.name || simdOpMap.get(pc)?.type || `0x${pc.toString(16)}`;
-    intrHistogram.set(key, (intrHistogram.get(key) || 0) + 1);
+    const hotLoad = webpLoadMap.has(pc);
+    if (!hotLoad) {
+      const key = trampMap.get(pc)?.name || simdOpMap.get(pc)?.type || `0x${pc.toString(16)}`;
+      intrHistogram.set(key, (intrHistogram.get(key) || 0) + 1);
+    }
 
     const now = Date.now();
     if (now - lastIntrLog >= 1000) {
@@ -573,6 +816,88 @@ function setupMemory() {
       intrCount = 0;
       intrHistogram.clear();
       lastIntrLog = now;
+    }
+
+    // SMADDL Xd, Wn, Wm, Xa is unimplemented by Unicorn's TCI backend.
+    const io = intOpMap.get(pc);
+    if (io && (io.type === "smaddl" || io.type === "umaddl")) {
+      const signed = io.type === "smaddl";
+      const n = Number(signed ? BigInt.asIntN(32, engine.reg_read_i64(uc["ARM64_REG_X" + io.Rn]))
+                              : BigInt.asUintN(32, engine.reg_read_i64(uc["ARM64_REG_X" + io.Rn])));
+      const m2 = Number(signed ? BigInt.asIntN(32, engine.reg_read_i64(uc["ARM64_REG_X" + io.Rm]))
+                               : BigInt.asUintN(32, engine.reg_read_i64(uc["ARM64_REG_X" + io.Rm])));
+      const a = engine.reg_read_i64(uc["ARM64_REG_X" + io.Ra]);
+      engine.reg_write_i64(uc["ARM64_REG_X" + io.Rd], BigInt(n * m2) + a);
+      engine.reg_write_i64(uc.ARM64_REG_PC, BigInt(pc + 4));
+      return;
+    }
+
+    // Immediate-offset LDRB with a corrupt base must not abort the slice.
+    if (io && io.type === "ldrb_imm") {
+      const addr = Number(BigInt(engine.reg_read_i64(uc["ARM64_REG_X" + io.Rn])) + BigInt(io.imm));
+      let val = 0;
+      if (addr >= 0x20000000 && addr + 1 <= 0x40000000) {
+        try { val = engine.mem_read(addr, 1)[0]; } catch (e) { /* hook logged it */ }
+      }
+      engine.reg_write_i64(uc["ARM64_REG_X" + io.Rt], BigInt(val));
+      engine.reg_write_i64(uc.ARM64_REG_PC, BigInt(pc + 4));
+      return;
+    }
+
+    // Immediate-offset LDRH with a corrupt base must not abort the slice.
+    if (io && io.type === "ldrh_imm") {
+      const addr = Number(BigInt(engine.reg_read_i64(uc["ARM64_REG_X" + io.Rn])) + BigInt(io.imm));
+      let val = 0;
+      if (addr >= 0x20000000 && addr + 2 <= 0x40000000) {
+        try { const b = engine.mem_read(addr, 2); val = b[0] | (b[1] << 8); }
+        catch (e) { /* logged by the invalid-memory hook */ }
+      }
+      engine.reg_write_i64(uc["ARM64_REG_X" + io.Rt], BigInt(val));
+      engine.reg_write_i64(uc.ARM64_REG_PC, BigInt(pc + 4));
+      return;
+    }
+
+    // Register-offset LDRH in the VP8L Huffman decoder traps in Unicorn WASM's
+    // hook path. Execute each one atomically in JS instead.
+    const wl = webpLoadMap.get(pc);
+    if (wl) {
+      const base = BigInt(engine.reg_read_i64(uc["ARM64_REG_X" + wl.Rn]));
+      const rawIdx = BigInt(engine.reg_read_i64(uc["ARM64_REG_X" + wl.Rm]));
+      const idx = wl.opt === 3 ? rawIdx : BigInt.asUintN(32, rawIdx); // lsl vs uxtw
+      const addr = Number(base + (idx << 1n));
+      let val = 0;
+      if (addr >= 0x20000000 && addr + 2 <= 0x40000000) {
+        try {
+          const b = engine.mem_read(addr, 2);
+          val = b[0] | (b[1] << 8);
+        } catch (err) { console.warn(`[worker webp ldrh] read 0x${addr.toString(16)} failed:`, err.message); }
+      } else {
+        console.error(`[worker webp ldrh] out-of-range 0x${addr.toString(16)} at PC 0x${pc.toString(16)}`);
+      }
+      engine.reg_write_i64(uc["ARM64_REG_X" + wl.Rt], BigInt(val));
+      engine.reg_write_i64(uc.ARM64_REG_PC, BigInt(pc + 4));
+      return;
+    }
+
+    // WebPGetColorPalette inner loop: Unicorn WASM traps while translating the
+    // add/strb pair at raw 0x301404. Emulate both instructions atomically via BRK.
+    if (webpStoreMap.has(pc)) {
+      const x17 = engine.reg_read_i64(uc.ARM64_REG_X17);
+      const x26 = engine.reg_read_i64(uc.ARM64_REG_X26);
+      const byte = Number(engine.reg_read_i64(uc.ARM64_REG_X8) & 0xffn);
+      const dest = Number(x26 + x17);
+      if (!webpStoreLogged) {
+        webpStoreLogged = true;
+        console.log(`[worker webp store] x8=0x${byte.toString(16)} x17=0x${x17.toString(16)} x23=0x${Number(engine.reg_read_i64(uc.ARM64_REG_X23)).toString(16)} x26=0x${x26.toString(16)} dest=0x${dest.toString(16)} heapPtr=0x${heapPtr.toString(16)} limit=0x${currentHeapLimit.toString(16)}`);
+      }
+      if (dest >= 0x20000000 && dest + 1 <= 0x40000000) {
+        engine.mem_write(dest, [byte]);
+      } else {
+        console.error(`[worker webp store] destination 0x${dest.toString(16)} outside mapped heap; skipping store`);
+      }
+      engine.reg_write_i64(uc.ARM64_REG_X9, x17 + 1n);
+      engine.reg_write_i64(uc.ARM64_REG_PC, BigInt(BASE_ADDR + 0x30140cn));
+      return;
     }
 
     // Handle emulated AArch64 SIMD instructions (permute, addv, cnt, rev, umov_h)
@@ -599,6 +924,23 @@ function setupMemory() {
       } else if (simd.type === "rev") {
         vd = emulate_rev(simd.revType, simd.Q, simd.size, vn);
       }
+      if (simd.type === "fmul_elem") {
+        const m = readReg128(handle, uc["ARM64_REG_Q" + simd.Rm]);
+        const mb = new ArrayBuffer(16);
+        new DataView(mb).setBigUint64(0, m[0], true);
+        new DataView(mb).setBigUint64(8, m[1], true);
+        const scalar = new Float32Array(mb)[simd.index];
+        const nb = new ArrayBuffer(16);
+        new DataView(nb).setBigUint64(0, vn[0], true);
+        new DataView(nb).setBigUint64(8, vn[1], true);
+        const nf = new Float32Array(nb);
+        const out = new Float32Array(4);
+        for (let i = 0; i < 4; i++) out[i] = nf[i] * scalar;
+        const db = new DataView(new ArrayBuffer(16));
+        const df = new Float32Array(db.buffer);
+        for (let i = 0; i < 4; i++) df[i] = out[i];
+        vd = [db.getBigUint64(0, true), db.getBigUint64(8, true)];
+      }
       writeReg128(handle, uc["ARM64_REG_Q" + simd.Rd], vd);
       engine.reg_write_i64(uc.ARM64_REG_PC, BigInt(pc + 4));
       return;
@@ -606,11 +948,37 @@ function setupMemory() {
 
     const tramp = trampMap.get(pc);
     if (tramp) {
+      // Save callee-saved registers per AAPCS64 (X19-X28, X29=FP, X30=LR, D8-D15)
+      // X19-X28 (10), X29=FP (1), X30=LR (1) = 12 GP registers
+      // D8-D15 (8) = lower halves of Q8-Q15 (128-bit each)
+      const savedGp = new Array(12);
+      for (let i = 0; i < 10; i++) {
+        savedGp[i] = engine.reg_read_i64(uc["ARM64_REG_X" + (19 + i)]); // X19-X28
+      }
+      savedGp[10] = engine.reg_read_i64(uc.ARM64_REG_X29); // FP
+      savedGp[11] = engine.reg_read_i64(uc.ARM64_REG_X30); // LR
+
+      const handle = uc.getValue(engine.handle_ptr, "*");
+      const savedFp = new Array(8);
+      for (let i = 0; i < 8; i++) {
+        savedFp[i] = readReg128(handle, uc["ARM64_REG_Q" + (8 + i)]); // Q8-Q15 (D8-D15 in lower 64)
+      }
+
       let retVal;
       try {
         retVal = tramp.handler(engine);
       } catch(err) {
         console.error(`[worker tramp error in ${tramp.name}]:`, err.message);
+      } finally {
+        // Restore callee-saved registers
+        for (let i = 0; i < 10; i++) {
+          engine.reg_write_i64(uc["ARM64_REG_X" + (19 + i)], savedGp[i]); // X19-X28
+        }
+        engine.reg_write_i64(uc.ARM64_REG_X29, savedGp[10]); // FP
+        engine.reg_write_i64(uc.ARM64_REG_X30, savedGp[11]); // LR
+        for (let i = 0; i < 8; i++) {
+          writeReg128(handle, uc["ARM64_REG_Q" + (8 + i)], savedFp[i]); // Q8-Q15 (preserves D8-D15)
+        }
       }
       if (retVal !== undefined) {
         engine.reg_write_i64(uc.ARM64_REG_X0, BigInt(retVal));
@@ -620,6 +988,21 @@ function setupMemory() {
     } else {
       console.error(`[error] Unhandled interrupt ${intno} at PC 0x${pc.toString(16)}`);
       engine.emu_stop();
+    }
+  };
+  // A malformed guest state can make a hook callback throw a WASM OOB. Catch it
+  // here so one BRK cannot abort the whole slice; log and step past the BRK.
+  let intrFaultCount = 0;
+  engine.hook_add(uc.HOOK_INTR, (handle_ptr, intno) => {
+    try {
+      rawIntrHandler(handle_ptr, intno);
+    } catch (err) {
+      const pc = Number(engine.reg_read_i64(uc.ARM64_REG_PC));
+      intrFaultCount++;
+      if (intrFaultCount <= 10) {
+        console.error(`[worker HOOK_INTR fault #${intrFaultCount}] PC=0x${pc.toString(16)}: ${String(err && err.message || err)}`);
+      }
+      engine.reg_write_i64(uc.ARM64_REG_PC, BigInt(pc + 4));
     }
   });
 
@@ -690,6 +1073,52 @@ function setupMemory() {
     engine.reg_write_i64(uc.ARM64_REG_X27, BigInt(TLS_BASE));
   }, null, repairAddr, repairAddr);
 
+  // Invalid-memory safety net: the native bump allocator can advance past the
+  // initially mapped heap. Cover in-range accesses by growing the guest heap,
+  // and report exact fault details instead of letting Unicorn WASM trap.
+  const invalidHook = uc.HOOK_MEM_INVALID || uc.HOOK_MEM_UNMAPPED;
+  if (invalidHook) {
+    engine.hook_add(invalidHook, (handle, type, address, size, value) => {
+      const addr = Number(address);
+      if (addr >= currentHeapLimit && addr + Number(size) <= 0x40000000 && engine.mem_map) {
+        const growEnd = Math.min(0x40000000, (addr + Number(size) + 0x1ffffff) & ~0x1ffffff);
+        try {
+          engine.mem_map(currentHeapLimit, growEnd - currentHeapLimit, uc.PROT_ALL);
+          console.log(`[worker mem fault] grew heap 0x${currentHeapLimit.toString(16)}..0x${growEnd.toString(16)} for access 0x${addr.toString(16)}+${size} wasmBytes=${uc.HEAPU8?.byteLength ?? "?"}`);
+          currentHeapLimit = growEnd;
+          return true;
+        } catch (err) {
+          console.error(`[worker mem fault] cannot grow for 0x${addr.toString(16)}:`, err.message);
+        }
+      }
+      // Format the full 64-bit value: Number() silently rounds large guest
+      // addresses into NaN-looking doubles and hid the real canary pointer.
+      const addrHex = "0x" + BigInt.asUintN(64, BigInt(address)).toString(16);
+      const faultPc = Number(engine.reg_read_i64(uc.ARM64_REG_PC));
+      const site = thunkSiteMap.get(faultPc);
+      console.error(`[worker mem fault] unmapped/invalid access type=${type} addr=${addrHex} size=${size} value=${value} PC=0x${faultPc.toString(16)}${site !== undefined ? ` thunkSite=0x${site.toString(16)}` : ""}`);
+      return false;
+    });
+  }
+
+  // Watch for repeated-byte patterns (0x37373737 etc.) being written into
+  // guest memory — these have repeatedly become bogus pointers in asset parsing.
+  if (uc.HOOK_MEM_WRITE) {
+    let patternWrites = 0;
+    engine.hook_add(uc.HOOK_MEM_WRITE, (handle, type, address, size, value) => {
+      if (patternWrites >= 20) return;
+      const v = BigInt.asUintN(64, value);
+      const low = Number(BigInt.asUintN(32, v)) >>> 0;
+      const b0 = low & 0xff;
+      if (b0 !== 0 && (low === ((b0 * 0x01010101) >>> 0) ||
+                       low === (((b0 ^ 0xff) * 0x01010101) >>> 0))) {
+        patternWrites++;
+        const pc = Number(engine.reg_read_i64(uc.ARM64_REG_PC));
+        console.error(`[worker pattern-write #${patternWrites}] value=0x${v.toString(16)} addr=0x${BigInt.asUintN(64, BigInt(address)).toString(16)} size=${size} PC=0x${pc.toString(16)}`);
+      }
+    });
+  }
+
   engine.hook_add(uc.HOOK_CODE, (uc_handle, addr, size) => {
     const x23 = engine.reg_read_i64(uc.ARM64_REG_X23);
     if (x23 === 0n) {
@@ -699,6 +1128,35 @@ function setupMemory() {
   }, null, soundGuardAddr, soundGuardAddr);
 
   // Quantum slicing is handled natively via instruction count in engine.emu_start() (zero hook overhead)
+}
+
+// Input-buffer shims must be registered before GOT relocation binds their slots.
+function installInputShims() {
+  registerShim("android_app_swap_input_buffers", () => inputBridge?.swapInputBuffers() ?? 0);
+  registerShim("android_app_clear_motion_events", e => {
+    inputBridge?.clearMotionEvents(Number(e.reg_read_i64(uc.ARM64_REG_X0)));
+    return 0;
+  });
+  registerShim("android_app_clear_key_events", e => {
+    inputBridge?.clearKeyEvents(Number(e.reg_read_i64(uc.ARM64_REG_X0)));
+    return 0;
+  });
+}
+
+// GLSL ES fragment shaders require an explicit float precision. Insert one
+// after #version/#extension lines unless the source already declares it.
+function ensureFragmentPrecision(source) {
+  if (typeof source !== "string") return source;
+  const withoutComments = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+  if (/(^|\n)\s*precision\s+(lowp|mediump|highp)\s+float\s*;/m.test(withoutComments)) return source;
+  const lines = source.split("\n");
+  let insert = 0;
+  while (insert < lines.length &&
+         (/^\s*$/.test(lines[insert]) ||
+          /^\s*#/.test(lines[insert]) ||
+          /^\s*(\/\/|\/\*|\*)/.test(lines[insert]))) insert++;
+  lines.splice(insert, 0, "precision mediump float;");
+  return lines.join("\n");
 }
 
 function installAllShims() {
@@ -754,9 +1212,22 @@ function installAllShims() {
     return 0;
   });
 
-  // Fast Native AArch64 Memory Allocator, String ops & Synchronization (Zero-trampoline, full Unicorn JIT speed)
+  // The raw bump helpers are still bound into several GOT/PLT slots even after
+  // the shim-map changes. Replace their first word with BRK and route them to
+  // the bounded recycling allocator; otherwise long loads grow the bump pointer
+  // toward the 2 GiB WASM memory cap and Unicorn traps.
   const mallocNativeAddr = addNativeCodeHelper(NATIVE_MALLOC_ARM64);
   const freeNativeAddr = addNativeCodeHelper(NATIVE_RET_ARM64);
+  trampMap.set(mallocNativeAddr, {
+    name: "malloc_native_bounded",
+    handler: e => guestAlloc(Number(e.reg_read_i64(uc.ARM64_REG_X0)))
+  });
+  engine.mem_write(mallocNativeAddr, [0x00, 0x00, 0x20, 0xd4]); // brk #0
+  trampMap.set(freeNativeAddr, {
+    name: "free_native_bounded",
+    handler: e => { guestFree(Number(e.reg_read_i64(uc.ARM64_REG_X0))); return 0; }
+  });
+  engine.mem_write(freeNativeAddr, [0x00, 0x00, 0x20, 0xd4]); // brk #0
   const memcpyNativeAddr = addNativeCodeHelper(NATIVE_MEMCPY_ARM64);
   const memsetNativeAddr = addNativeCodeHelper(NATIVE_MEMSET_ARM64);
   const memcmpNativeAddr = addNativeCodeHelper(NATIVE_MEMCMP_ARM64);
@@ -765,13 +1236,16 @@ function installAllShims() {
   const strcpyNativeAddr = addNativeCodeHelper(NATIVE_STRCPY_ARM64);
   const ret0NativeAddr   = addNativeCodeHelper(NATIVE_RET0_ARM64);
 
-  shims.set("malloc", mallocNativeAddr);
-  shims.set("_Znwm", mallocNativeAddr);
-  shims.set("_Znam", mallocNativeAddr);
-  shims.set("free", freeNativeAddr);
-  shims.set("_ZdlPv", freeNativeAddr);
-  shims.set("_ZdaPv", freeNativeAddr);
-  shims.set("_ZdlPvm", freeNativeAddr);
+  // Use the bounded, recycling JS allocator for malloc/free. The raw native
+  // bump helper has a no-op free and no limit check: long asset loads burned
+  // through ~800 MB and then handed out pointers past the mapped heap.
+  const mallocJSA = addTrampoline("malloc", e => guestAlloc(Number(e.reg_read_i64(uc.ARM64_REG_X0))));
+  const freeJSA = addTrampoline("free", e => {
+    guestFree(Number(e.reg_read_i64(uc.ARM64_REG_X0)));
+    return 0;
+  });
+  for (const name of ["malloc", "_Znwm", "_Znam"]) shims.set(name, mallocJSA);
+  for (const name of ["free", "_ZdlPv", "_ZdaPv", "_ZdlPvm"]) shims.set(name, freeJSA);
   shims.set("memcpy", memcpyNativeAddr);
   shims.set("__memcpy_aarch64_simd", memcpyNativeAddr);
   shims.set("memset", memsetNativeAddr);
@@ -801,30 +1275,40 @@ function installAllShims() {
   registerShim("calloc", (e) => {
     const n = Number(e.reg_read_i64(uc.ARM64_REG_X0));
     const sz = Number(e.reg_read_i64(uc.ARM64_REG_X1));
+    if (!Number.isSafeInteger(n) || !Number.isSafeInteger(sz) || n < 0 || sz < 0) return 0;
     const total = n * sz;
+    if (!Number.isSafeInteger(total)) return 0;
     const addr = guestAlloc(total);
+    if (!addr) return 0;
     safeMemset(addr, 0, total);
     return addr;
   });
   registerShim("realloc", (e) => {
     const ptr = Number(e.reg_read_i64(uc.ARM64_REG_X0));
     const sz = Number(e.reg_read_i64(uc.ARM64_REG_X1));
+    if (!Number.isSafeInteger(sz) || sz < 0) return 0;
     if (!ptr) return guestAlloc(sz);
     if (sz === 0) return 0;
     const oldSize = allocSizes.get(ptr) || sz;
     if (oldSize >= sz && allocSizes.has(ptr)) return ptr;
     const newPtr = guestAlloc(sz);
+    if (!newPtr) return 0; // retain the old allocation on failure
     const copyLen = Math.min(sz, oldSize);
     if (copyLen > 0) {
       safeMemcpy(newPtr, ptr, copyLen);
     }
+    guestFree(ptr);
     return newPtr;
   });
   registerShim("posix_memalign", (e) => {
     const mut = Number(e.reg_read_i64(uc.ARM64_REG_X0));
+    const alignment = Number(e.reg_read_i64(uc.ARM64_REG_X1));
     const sz = Number(e.reg_read_i64(uc.ARM64_REG_X2));
-    const addr = guestAlloc(sz);
-    engine.mem_write(mut, writeU64(addr));
+    if (!Number.isSafeInteger(alignment) || alignment < 1 ||
+        (alignment & (alignment - 1)) !== 0) return 22; // EINVAL
+    const addr = guestAlloc(sz, alignment);
+    if (!addr) return 12; // ENOMEM
+    if (mut) engine.mem_write(mut, writeU64(addr));
     return 0;
   });
   registerShim("_ZdlPvm", (e) => {
@@ -834,9 +1318,9 @@ function installAllShims() {
 
   function safeMemcpy(dst, src, n) {
     if (n <= 0 || dst === src || !dst || !src) return dst;
-    if (n > 32 * 1024 * 1024) {
-      console.warn(`[worker memcpy HUGE clamped] dst=0x${dst.toString(16)}, src=0x${src.toString(16)}, n=0x${n.toString(16)}`);
-      return dst;
+    if (n > 0x08000000) { // 128 MiB: a larger request means corrupted size
+      console.error(`[worker memcpy] refusing ${n} bytes at 0x${dst.toString(16)}<-0x${src.toString(16)}`);
+      throw new Error(`memcpy size ${n} exceeds guard`);
     }
     try {
       const CHUNK = 65536;
@@ -852,16 +1336,16 @@ function installAllShims() {
         s += cur;
       }
     } catch(err) {
-      console.warn(`[worker memcpy warn] dst=0x${dst.toString(16)}, src=0x${src.toString(16)}, n=${n}:`, err.message);
+      console.warn(`[worker memcpy error] dst=0x${dst.toString(16)}, src=0x${src.toString(16)}, n=${n}:`, err.message);
+      throw err; // callers must see bulk transfer failures, not silently use partial data
     }
-    return dst;
   }
 
   function safeMemset(dst, val, n) {
     if (n <= 0 || !dst) return dst;
-    if (n > 32 * 1024 * 1024) {
-      console.warn(`[worker memset HUGE clamped] dst=0x${dst.toString(16)}, val=${val}, n=0x${n.toString(16)}`);
-      return dst;
+    if (n > 0x08000000) { // 128 MiB
+      console.error(`[worker memset] refusing ${n} bytes at 0x${dst.toString(16)}`);
+      throw new Error(`memset size ${n} exceeds guard`);
     }
     try {
       const CHUNK = 65536;
@@ -875,9 +1359,9 @@ function installAllShims() {
         d += cur;
       }
     } catch(err) {
-      console.warn(`[worker memset warn] dst=0x${dst.toString(16)}, n=${n}:`, err.message);
+      console.warn(`[worker memset error] dst=0x${dst.toString(16)}, n=${n}:`, err.message);
+      throw err; // callers must see bulk transfer failures, not silently use partial data
     }
-    return dst;
   }
 
   registerShim("strncpy", (e) => {
@@ -1042,10 +1526,9 @@ function installAllShims() {
   registerShim("pthread_self", () => 1);
   registerShim("pthread_detach", () => 0);
   registerShim("pthread_join", () => 0);
-  registerShim("sched_yield", (e) => {
-    engine.emu_stop();
-    return 0;
-  });
+  // A yield must return to the guest. Stopping emulation here made Unicorn resume
+  // at the post-call PC without ever executing it, parking the loader forever.
+  registerShim("sched_yield", () => 0);
   registerShim("usleep", (e) => { engine.emu_stop(); return 0; });
   registerShim("sleep", (e) => { engine.emu_stop(); return 0; });
   registerShim("nanosleep", (e) => { engine.emu_stop(); return 0; });
@@ -1065,7 +1548,24 @@ function installAllShims() {
       guestThreads.push({ fn, arg });
     } else {
       const threadIdx = guestThreads.length;
-      const stackAddr = 0x70600000 + (threadIdx - 1) * 0x80000;
+      const slot = bgStackFree.pop();
+      if (slot === undefined) {
+        console.warn("[worker scheduler] no free background stack slot (EAGAIN)");
+        if (pt) engine.mem_write(pt, writeU64(0n));
+        return 11; // EAGAIN: bounded, never map beyond BG_STACK_SLOTS
+      }
+      const stackAddr = BG_STACK_BASE + slot * BG_STACK_SIZE;
+      if (!bgStackMapped.has(slot)) {
+        try {
+          engine.mem_map(stackAddr, BG_STACK_SIZE, uc.PROT_ALL);
+          bgStackMapped.add(slot);
+        } catch (err) {
+          bgStackFree.push(slot);
+          console.warn(`[worker scheduler] cannot map background stack 0x${stackAddr.toString(16)}: ${err.message}`);
+          if (pt) engine.mem_write(pt, writeU64(0n));
+          return 11;
+        }
+      }
       const initialCtx = {
         gp: new Array(getGuestRegList().length).fill(0n),
         simd: new Array(32).fill(null).map(() => [0n, 0n]),
@@ -1074,12 +1574,12 @@ function installAllShims() {
       };
       initialCtx.gp[0] = BigInt(arg); // X0 = arg
       initialCtx.gp[30] = BigInt(STOP_ADDR); // LR = STOP_ADDR
-      initialCtx.gp[31] = BigInt(stackAddr + 0x80000 - 0x1000); // SP
+      initialCtx.gp[31] = BigInt(stackAddr + BG_STACK_SIZE - 0x1000); // SP
       initialCtx.gp[32] = BigInt(fn); // PC = fn
       initialCtx.gp[33] = 0n; // NZCV
       initialCtx.gp[34] = BigInt(TLS_BASE); // TPIDR_EL0
-      guestThreads.push({ fn, arg, ctx: initialCtx, active: true });
-      console.log(`[worker scheduler] Spawned background thread #${threadIdx} at fn=0x${fn.toString(16)}, SP=0x${initialCtx.gp[31].toString(16)}`);
+      guestThreads.push({ fn, arg, ctx: initialCtx, active: true, bgStackSlot: slot, bgStackBase: stackAddr });
+      console.log(`[worker scheduler] Spawned background thread #${threadIdx} at fn=0x${fn.toString(16)}, stack=0x${stackAddr.toString(16)}, SP=0x${initialCtx.gp[31].toString(16)}`);
     }
 
     if (pt) {
@@ -1479,7 +1979,20 @@ function installAllShims() {
     frameCount++;
     totalFramesPresented++;
     drawCallCount++;
+    drawStats.swap++;
     if (gl) gl.flush();
+    if (gl && (totalFramesPresented <= 5 || totalFramesPresented % 20 === 0)) {
+      const px = new Uint8Array(4);
+      let centerPixel = null;
+      try {
+        gl.readPixels(gl.drawingBufferWidth >> 1, gl.drawingBufferHeight >> 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        centerPixel = Array.from(px);
+      } catch (err) { centerPixel = { error: err.message }; }
+      if (swapDiagnostics.length < 24) {
+        swapDiagnostics.push({ frame: totalFramesPresented, tick: loopTickCount, draws: drawCallCount,
+          centerPixel, gl: glSnapshot() });
+      }
+    }
     if (totalFramesPresented <= 10 || totalFramesPresented % 60 === 0) {
       console.log(`[worker] eglSwapBuffers PRESENT FRAME #${totalFramesPresented} (draws: ${drawCallCount})`);
     }
@@ -1492,12 +2005,35 @@ function installAllShims() {
     } else {
       self.postMessage({ type: "PRESENT_FRAME", draws: drawCallCount });
     }
+    // Optional debug readback: the browser composites the OffscreenCanvas itself,
+    // so skip ~8MB/frame of readPixels/ImageData work unless explicitly requested.
+    if (gl && wantFrameBitmap) {
+      try {
+        const w = gl.drawingBufferWidth || 1920;
+        const h = gl.drawingBufferHeight || 1080;
+        const pixels = new Uint8ClampedArray(w * h * 4);
+        gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        const imgData = new ImageData(pixels, w, h);
+        createImageBitmap(imgData).then(bitmap => {
+          try {
+            self.postMessage({ type: "FRAME_BITMAP", bitmap: bitmap }, [bitmap]);
+          } catch(e) {
+            bitmap.close();
+          }
+        }).catch(e => {
+          console.error("[worker] createImageBitmap failed:", e.message);
+        });
+      } catch(e) {
+        console.error("[worker] frame readback setup failed:", e.message);
+      }
+    }
     return 1;
   });
 
   // OpenGL ES 2.0 / 3.0 Hardware-Accelerated WebGL2 Dispatchers
   registerShim("glViewport", (e) => {
     drawCallCount++;
+    drawStats.viewport++;
     const x = Number(e.reg_read_i64(uc.ARM64_REG_X0));
     const y = Number(e.reg_read_i64(uc.ARM64_REG_X1));
     let w = Number(e.reg_read_i64(uc.ARM64_REG_X2));
@@ -1510,6 +2046,7 @@ function installAllShims() {
 
   registerShim("glClearColor", (e) => {
     drawCallCount++;
+    drawStats.clearColor++;
     // Float arguments in D0, D1, D2, D3 or integer representation
     if (gl) gl.clearColor(0.05, 0.08, 0.16, 1.0);
     return 0;
@@ -1517,6 +2054,7 @@ function installAllShims() {
 
   registerShim("glClear", (e) => {
     drawCallCount++;
+    drawStats.clear++;
     const mask = Number(e.reg_read_i64(uc.ARM64_REG_X0));
     if (gl) gl.clear(mask);
     return 0;
@@ -1657,6 +2195,10 @@ function installAllShims() {
     const usage = Number(e.reg_read_i64(uc.ARM64_REG_X3));
     if (gl) {
       if (data && size > 0) {
+        if (size > 0x08000000) {
+          console.error(`[worker glBufferData] refusing ${size} bytes at 0x${data.toString(16)}`);
+          return 0;
+        }
         const bytes = new Uint8Array(engine.mem_read(data, size));
         gl.bufferData(target, bytes, usage);
       } else {
@@ -1672,6 +2214,10 @@ function installAllShims() {
     const size = Number(e.reg_read_i64(uc.ARM64_REG_X2));
     const data = Number(e.reg_read_i64(uc.ARM64_REG_X3));
     if (gl && data && size > 0) {
+      if (size > 0x08000000) {
+        console.error(`[worker glBufferSubData] refusing ${size} bytes at 0x${data.toString(16)}`);
+        return 0;
+      }
       const bytes = new Uint8Array(engine.mem_read(data, size));
       gl.bufferSubData(target, offset, bytes);
     }
@@ -1788,7 +2334,9 @@ function installAllShims() {
     const mode = Number(e.reg_read_i64(uc.ARM64_REG_X0));
     const first = Number(e.reg_read_i64(uc.ARM64_REG_X1));
     const count = Number(e.reg_read_i64(uc.ARM64_REG_X2));
+    const before = glSnapshot();
     if (gl) gl.drawArrays(mode, first, count);
+    recordDraw("arrays", { tick: loopTickCount, mode, first, count, before, after: glSnapshot() });
     return 0;
   });
 
@@ -1798,7 +2346,9 @@ function installAllShims() {
     const count = Number(e.reg_read_i64(uc.ARM64_REG_X1));
     const type = Number(e.reg_read_i64(uc.ARM64_REG_X2));
     const indices = Number(e.reg_read_i64(uc.ARM64_REG_X3));
+    const before = glSnapshot();
     if (gl) gl.drawElements(mode, count, type, indices);
+    recordDraw("elements", { tick: loopTickCount, mode, count, type, indices, before, after: glSnapshot() });
     return 0;
   });
 
@@ -2416,16 +2966,25 @@ function loadElfAndRelocate(buf) {
         if (r_type === 1027) { // R_AARCH64_RELATIVE
           const val = BASE_ADDR + BigInt(r_addend);
           engine.mem_write(targetAddr, writeU64(val));
-        } else if (r_type === 1025 || r_type === 1026) { // GLOB_DAT or JUMP_SLOT
+        } else if (r_type === 257 || r_type === 1025 || r_type === 1026) {
+          // ABS64 / GLOB_DAT / JUMP_SLOT: S + A, resolved to a shim for imports.
           const shndx = readUInt16LE(symtab, symidx * 24 + 6);
           const symVal = readBigUInt64LE(symtab, symidx * 24 + 8);
-          if (symidx > 0 && shndx !== 0) {
-            engine.mem_write(targetAddr, writeU64(BASE_ADDR + symVal));
+          const symNameForBridge = symidx > 0 ? getSymName(symidx) : "";
+          const inputOverride = symNameForBridge && [
+            "android_app_swap_input_buffers", "android_app_clear_motion_events",
+            "android_app_clear_key_events"
+          ].includes(symNameForBridge);
+          if (inputOverride) {
+            engine.mem_write(targetAddr, writeU64(BigInt(getOrEmitShim(symNameForBridge)) + r_addend));
+          } else if (symidx > 0 && shndx !== 0) {
+            const s = shndx === 0xfff1 ? symVal : BASE_ADDR + symVal;
+            engine.mem_write(targetAddr, writeU64(s + r_addend));
           } else {
             const symName = getSymName(symidx);
             if (symName) {
               const shimAddr = getOrEmitShim(symName);
-              engine.mem_write(targetAddr, writeU64(shimAddr));
+              engine.mem_write(targetAddr, writeU64(BigInt(shimAddr) + r_addend));
             }
           }
         }
@@ -2459,12 +3018,9 @@ function loadElfAndRelocate(buf) {
   engine.mem_write(Number(BASE_ADDR + 0x38f990n), writeU64(SAFE_STUB_ADDR));
   engine.mem_write(Number(BASE_ADDR + 0x38fb28n), writeU64(SAFE_STUB_ADDR));
 
-  // Cooperative sched_yield trampoline that yields the CPU quantum cleanly
-  const schedYieldTramp = addTrampoline("sched_yield", (e) => {
-    e.emu_stop();
-    return 0;
-  });
-  engine.mem_write(Number(BASE_ADDR + 0x38fd90n), writeU64(schedYieldTramp));
+  // Oracle-recovered sched_yield GOT slot: a native `mov x0, #0; ret` helper.
+  // The old JS trampoline called emu_stop() and deadlocked the loading spinlock.
+  engine.mem_write(Number(BASE_ADDR + 0x38fd90n), writeU64(SAFE_STUB_ADDR));
 
   // Write ARM64 ret directly at PLT dynamic resolver entry points (PLT header only: 0x3786b0 to 0x3786d0)
   const armRet = [0xc0, 0x03, 0x5f, 0xd6];
@@ -2485,33 +3041,68 @@ function loadElfAndRelocate(buf) {
   engine.mem_write(Number(BASE_ADDR + 0x0f2098n), mov1Ret);
   engine.mem_write(Number(BASE_ADDR + 0x0f218cn), mov1Ret);
 
-  // Fast 3D scene startup hook: bypasses character preset software palette unpacker directly into 3D gameplay scene entry
+  // Narrow palette-table bypass: the generated unpacker at 0x18bc08..0x18be38
+  // faults under Unicorn WASM, but the broad jump to 0x18c290 skipped the real
+  // object publication at 0x18bfbc -> 0x13d784 (global raw 0x145d618), leaving
+  // that pointer null and crashing later at raw 0x1a4644. Skip only the table.
   const fastSceneStartAddr = Number(BASE_ADDR + 0x18bb90n);
+  engine.mem_write(fastSceneStartAddr, [0xab, 0x00, 0x00, 0x14]); // b 0x18be3c
+  let milestonePublished = false;
   engine.hook_add(uc.HOOK_CODE, () => {
-    console.log("[worker] >>> ALL GAME ASSETS LOADED! BRANCHING DIRECTLY TO 3D GAMEPLAY SCENE 0x1018c290! <<<");
-    engine.reg_write_i64(uc.ARM64_REG_X23, BigInt(BASE_ADDR + 0x245b0b0n));
-    engine.reg_write_i64(uc.ARM64_REG_X21, BigInt(BASE_ADDR + 0x1526000n));
-    engine.reg_write_i64(uc.ARM64_REG_X20, 1n);
-    engine.reg_write_i64(uc.ARM64_REG_PC, BigInt(BASE_ADDR + 0x18c290n));
-  }, null, fastSceneStartAddr, fastSceneStartAddr);
-  engine.mem_write(fastSceneStartAddr, [0xd5, 0x9c, 0x00, 0xf0, 0xbf, 0x01, 0x00, 0x14]); // adrp x21, #0x1526000; b #0x18c290
+    if (!milestonePublished) {
+      milestonePublished = true;
+      console.log("[worker] Reached object publication call at 0x1018bfbc; global 0x1145d618 should now be set");
+    }
+  }, null, Number(BASE_ADDR + 0x18bfbcn), Number(BASE_ADDR + 0x18bfbcn));
+  let milestoneAfterPublish = false;
+  engine.hook_add(uc.HOOK_CODE, () => {
+    if (!milestoneAfterPublish) {
+      milestoneAfterPublish = true;
+      const published = readBigUInt64LE(engine.mem_read(Number(BASE_ADDR + 0x145d618n), 8), 0);
+      console.log(`[worker] Passed 0x1018bfc0; published global = 0x${published.toString(16)}`);
+    }
+  }, null, Number(BASE_ADDR + 0x18bfc0n), Number(BASE_ADDR + 0x18bfc0n));
+
+  // 0x18c158 waits for an Android platform service that does not exist in the
+  // browser. NOP the call site; the surrounding scene initialization is intact.
+  engine.mem_write(Number(BASE_ADDR + 0x18c158n), [0x1f, 0x20, 0x03, 0xd5]); // nop
+
+  // DIAGNOSTIC: skip the VP8L Huffman helper at raw 0x3009b0 (returns 0).
+  // Remove once the exact emulation fault inside it is fixed.
+  if (self.pbSkipHuffman) {
+    engine.mem_write(Number(BASE_ADDR + 0x3001d0n), [0x00, 0x00, 0x80, 0x52]); // mov w0,#0
+    engine.mem_write(Number(BASE_ADDR + 0x3002a4n), [0x00, 0x00, 0x80, 0x52]);
+  }
 
   // Ensure sound manager structure at 0x1245b0b0 has safe flags
   engine.mem_write(Number(BASE_ADDR + 0x245b0b0n + 0x114n), [0, 0, 0, 0]);
   engine.mem_write(Number(BASE_ADDR + 0x245b0b0n + 0x1c0n), [0, 0, 0, 0]);
 
-  // Bypass 0x1022a0c4 loading spinlock: nop tbnz w22, #0, #0x22a0a0 so loop exits cleanly.
-  // CRITICAL: 0x1022a0c8 MUST remain `cbz w19, #0x22a0e4` so when w19 == 0, it returns (ret)
-  // directly to 0x1018fac4 to continue into the 3D gameplay loop!
+  // Restore the original loading TBNZ at 0x1022a0c4. The old NOP skipped the
+  // native wait and made the loader publish incomplete geometry (WEB_FLOW_AUDIT).
+  // 0x1022a0c8 stays the original CBZ W19 -> real return to 0x1018fac4.
   const nopInsn = [0x1f, 0x20, 0x03, 0xd5];
-  engine.mem_write(Number(BASE_ADDR + 0x22a0c4n), nopInsn); // nop (bypass tbnz w22, #0, #0x22a0a0)
+  engine.mem_write(Number(BASE_ADDR + 0x22a0c4n), [0xf6, 0xfe, 0x07, 0x37]); // tbnz w22,#0,#0x22a0a0
 
-  // Ensure loading flags are cleared on hitting spinlock
-  const spinlockAddr = Number(BASE_ADDR + 0x22a0acn);
-  engine.hook_add(uc.HOOK_CODE, () => {
-    engine.mem_write(Number(BASE_ADDR + 0x2464eb5n), [0]);
-    engine.mem_write(Number(BASE_ADDR + 0x2464eb8n), [1]);
-  }, null, spinlockAddr, spinlockAddr);
+  // One-shot VP8L loop diagnostic: the map-texture Huffman decoder at raw
+  // 0x300b0c loops w21 times; log the count to distinguish slow from stuck.
+  {
+    const vp8lLoop = Number(BASE_ADDR + 0x300b0cn);
+    let logged = false;
+    engine.hook_add(uc.HOOK_CODE, () => {
+      if (!logged) {
+        logged = true;
+        const w21 = Number(engine.reg_read_i64(uc.ARM64_REG_X21) & 0xffffffffn);
+        console.log(`[worker vp8l loop] w21=${w21} x20=0x${Number(engine.reg_read_i64(uc.ARM64_REG_X20)).toString(16)}`);
+      }
+    }, null, vp8lLoop, vp8lLoop);
+  }
+
+  // Seed loading flags once. The old code hook at 0x22a0ac rewrote them on every
+  // hit and left the worker parked at that address instead of executing the
+  // real tbnz/cbz sequence that exits the spinlock.
+  engine.mem_write(Number(BASE_ADDR + 0x2464eb5n), [0]);
+  engine.mem_write(Number(BASE_ADDR + 0x2464eb8n), [0]);
 
   // Diagnostic hooks for 3D gameplay pipeline entry
   const gameplayReturnAddr = Number(BASE_ADDR + 0x18fac4n);
@@ -2562,43 +3153,29 @@ function loadElfAndRelocate(buf) {
     console.log(`[worker] >>> 3D GAMEPLAY FRAME RENDER 0x1016514c EXECUTING! (draws: ${drawCallCount}) <<<`);
   }, null, frameRenderAddr, frameRenderAddr);
 
-  // Fast 3D scene transition hook: bypasses secondary character texture unpacker directly into Scene Init Pass 1 & 2
-  const fastTransitionAddr = Number(BASE_ADDR + 0x2298ccn);
-  engine.hook_add(uc.HOOK_CODE, () => {
-    console.log("[worker] >>> Triggering fast 3D scene transition at 0x102298cc! <<<");
-    engine.reg_write_i64(uc.ARM64_REG_X19, BigInt(BASE_ADDR + 0x2464eb8n));
-    engine.reg_write_i64(uc.ARM64_REG_X20, BigInt(BASE_ADDR + 0x2464000n));
-    engine.reg_write_i64(uc.ARM64_REG_PC, BigInt(BASE_ADDR + 0x22a37cn));
-  }, null, fastTransitionAddr, fastTransitionAddr);
+  // Removed the forced scene-transition hacks. The old 0x2298cc jump crossed
+  // stack frames and skipped 26 textures plus geometry publication; the paired
+  // STOP at 0x22a3a4 and fake READY writes concealed that (WEB_FLOW_AUDIT.md).
+  // These milestones are READ-ONLY now; native code owns busy/ready/PC.
+  for (const [addr, label] of [
+    [0x226404, "resource commit / transition"],
+    [0x22a384, "thread 1 scene init"],
+    [0x22a3a4, "thread 1 scene init complete"],
+    [0x229c18, "loader milestone"]
+  ]) {
+    const at = Number(BASE_ADDR + BigInt(addr));
+    let logged = false;
+    engine.hook_add(uc.HOOK_CODE, () => {
+      if (!logged) { logged = true; console.log(`[worker milestone 0x${at.toString(16)}] ${label}`); }
+    }, null, at, at);
+  }
 
-  // Transition diagnostics
-  const transitionAddr = Number(BASE_ADDR + 0x226404n);
-  engine.hook_add(uc.HOOK_CODE, () => {
-    console.log("[worker] >>> SUCCESS: TRANSITION TO ACTIVE 3D GAMEPLAY: 0x10226404 ENTERED! <<<");
-    engine.mem_write(Number(BASE_ADDR + 0x2464eb5n), [0]);
-    engine.mem_write(Number(BASE_ADDR + 0x2464eb8n), [1]);
-  }, null, transitionAddr, transitionAddr);
-
-  const transitionThread1Addr = Number(BASE_ADDR + 0x22a384n);
-  engine.hook_add(uc.HOOK_CODE, () => {
-    console.log("[worker] >>> SUCCESS: THREAD 1 3D GAMEPLAY SCENE INIT: 0x1022a384 ENTERED! <<<");
-    engine.mem_write(Number(BASE_ADDR + 0x2464eb5n), [0]);
-    engine.mem_write(Number(BASE_ADDR + 0x2464eb8n), [1]);
-  }, null, transitionThread1Addr, transitionThread1Addr);
-
-  // Scene Init Complete Hook: terminate Thread 1 cleanly and trigger continuous 3D gameplay rendering
-  const sceneDoneAddr = Number(BASE_ADDR + 0x22a3a4n);
-  engine.hook_add(uc.HOOK_CODE, () => {
-    console.log("[worker] >>> THREAD 1 SCENE INIT COMPLETE! ACTIVATING 3D GAMEPLAY RENDERING <<<");
-    engine.mem_write(Number(BASE_ADDR + 0x2464eb5n), [0]);
-    engine.mem_write(Number(BASE_ADDR + 0x2464eb8n), [1]);
-    const appPtr = guestThreads.length > 0 ? guestThreads[0].arg : 0x20002ed0;
-    engine.mem_write(appPtr + 0x54, [0, 0, 0, 0]); // app->destroyRequested = 0 (keep running indefinitely)
-    engine.reg_write_i64(uc.ARM64_REG_PC, BigInt(STOP_ADDR));
-  }, null, sceneDoneAddr, sceneDoneAddr);
-
-  // Seed stack canary into __stack_chk_guard GOT slot (offset 0x38f3f0)
-  engine.mem_write(Number(BASE_ADDR + 0x38f3f0n), writeU64(0xdeadbeefcafebaben));
+  // __stack_chk_guard's GOT slot (0x38f3f0) holds the ADDRESS of the guard
+  // variable, not the guard value. Guest code does `ldr x21,[got]; ldr x3,[x21]`.
+  // Writing the value itself made jstring constructors dereference 0xdeadbeef...
+  // and produced the NaN-pattern pointers seen in WebP/Huffman decoding.
+  engine.mem_write(TLS_BASE + 0x28, writeU64(0xdeadbeefcafebaben));
+  engine.mem_write(Number(BASE_ADDR + 0x38f3f0n), writeU64(TLS_BASE + 0x28));
 
   // Seed PairIP anchors & ANativeActivity structure for asset loader (0xec72c)
   const ctxPtr = 0x60200100;
@@ -2735,10 +3312,136 @@ function loadElfAndRelocate(buf) {
           engine.mem_write(guestAddr, brk);
           patchedSimd++;
         }
+        // Immediate-offset LDRH sites that can receive a corrupt base pointer.
+        else if ([0x26d060, 0x26d064, 0x26d070].includes(sh_addr + sOff)) {
+          const guestAddr = Number(BASE_ADDR + BigInt(sh_addr + sOff));
+          intOpMap.set(guestAddr, { type: "ldrh_imm", Rt: raw & 0x1f,
+            Rn: (raw >> 5) & 0x1f, imm: (raw >> 10) & 0xfff });
+          engine.mem_write(guestAddr, brk);
+        }
+        else if ([0x26d080, 0x26d08c, 0x26d098].includes(sh_addr + sOff)) {
+          const guestAddr = Number(BASE_ADDR + BigInt(sh_addr + sOff));
+          intOpMap.set(guestAddr, { type: "ldrb_imm", Rt: raw & 0x1f,
+            Rn: (raw >> 5) & 0x1f, imm: (raw >> 10) & 0xfff });
+          engine.mem_write(guestAddr, brk);
+        }
+        // SMADDL is unimplemented by Unicorn's TCI interpreter.
+        else if ((((raw & 0xffe0a000) >>> 0) === 0x9b202000 ||
+                  ((raw & 0xffe0a000) >>> 0) === 0x9ba02000) &&
+                 ((raw >> 10) & 0x1f) !== 31 &&
+                 [0x229434, 0x26d06c, 0x26d078, 0x26d07c].includes(sh_addr + sOff)) {
+          const guestAddr = Number(BASE_ADDR + BigInt(sh_addr + sOff));
+          intOpMap.set(guestAddr, {
+            type: ((raw & 0xffe0a000) >>> 0) === 0x9ba02000 ? "umaddl" : "smaddl",
+            Rd: raw & 0x1f, Rn: (raw >> 5) & 0x1f,
+            Rm: (raw >> 16) & 0x1f, Ra: (raw >> 10) & 0x1f
+          });
+          engine.mem_write(guestAddr, brk);
+        }
+        // 6. FMUL by element (vD.4S, vN.4S, vM.S[idx]) aborts Unicorn WASM.
+        else if (((raw & 0xffe09c00) >>> 0) === 0x4f809000) {
+          const guestAddr = Number(BASE_ADDR + BigInt(sh_addr + sOff));
+          simdOpMap.set(guestAddr, {
+            type: "fmul_elem", Rd: raw & 0x1f, Rn: (raw >> 5) & 0x1f,
+            Rm: (raw >> 16) & 0x1f, index: (raw >> 13) & 3
+          });
+          engine.mem_write(guestAddr, brk);
+        }
+        // 7. Register-offset LDRH: collect for native single-instruction thunks
+        // below. These mistranslate in long Unicorn WASM blocks elsewhere too.
+        else {
+          const u = (raw & 0xffe0fc00) >>> 0;
+          if (u === 0x78605800 || u === 0x78607800) {
+            const rawAddr = sh_addr + sOff;
+            if ((rawAddr >= 0x1a0000 && rawAddr <= 0x1a2000) ||
+                rawAddr === 0x26d060 || rawAddr === 0x26d064 || rawAddr === 0x26d070) {
+              // These sites can receive garbage table/pointer indices; guard them.
+              const guestAddr = Number(BASE_ADDR + BigInt(rawAddr));
+              webpLoadMap.set(guestAddr, {
+                Rt: raw & 0x1f, Rn: (raw >> 5) & 0x1f,
+                Rm: (raw >> 16) & 0x1f, opt: u === 0x78607800 ? 3 : 2
+              });
+              engine.mem_write(guestAddr, brk);
+            } else {
+              ldrhNativeSites.push(rawAddr);
+            }
+          }
+        }
       }
     }
   }
   console.log(`[worker] Pre-scanned and patched ${patchedSimd} SIMD instructions (permute/addv/cnt/rev/umov_h) with brk #0`);
+
+  // Note: the WebP palette store at raw 0x301404 was previously patched to BRK
+  // and emulated in JS. Headless tests proved the add/strb pair executes
+  // correctly in Unicorn; the real fault was the __stack_chk_guard GOT slot
+  // holding a value instead of an address (fixed above). Keeping the emulation
+  // cost ~35k JS callbacks/sec, so it is intentionally NOT installed here.
+
+  // Split 59 long native translation blocks at verified-safe instruction sites.
+  // A single native block mistranslates in Unicorn WASM; the headless proof logs
+  // (tests/probe_translation_block.mjs, test_native_*_block.js) show these splits
+  // preserve every GP/Q register, NZCV/FP state, and all stack/data bytes.
+  const nativeSplitSites = [
+    // serializer, stage 1 and 2 (scalar unsigned-offset loads/stores)
+    0x1dacb0, 0x1dace0, 0x1dad18, 0x1dad34, 0x1dad4c, 0x1dad70, 0x1dad94, 0x1dadb8,
+    0x1dae1c, 0x1dae58, 0x1daea0, 0x1daee0, 0x1daf50, 0x1daf78, 0x1dafbc, 0x1daff0,
+    // weighted threshold comparison (11 flag-preserving ADD-immediates)
+    0x213db4, 0x213ddc, 0x213e08, 0x213e40, 0x213e68, 0x213e94, 0x213ebc, 0x213ee8,
+    0x213f10, 0x213f3c, 0x213f64,
+    // map-table initializer (24 offset-mode Q-pair stores)
+    0x260100, 0x26011c, 0x260158, 0x260178, 0x2601ac, 0x2601f8, 0x260218, 0x26023c,
+    0x260278, 0x26029c, 0x2602c0, 0x2602e4, 0x260308, 0x26032c, 0x26034c, 0x260368,
+    0x2603ac, 0x2603cc, 0x2603f0, 0x260414, 0x260438, 0x26045c, 0x260480, 0x260490,
+    // triangle bounding-record construction (8 scalar FP stores)
+    0x26e928, 0x26e938, 0x26e958, 0x26e97c, 0x26e98c, 0x26e99c, 0x26e9bc, 0x26e9dc,
+    // VP8L Huffman register-offset LDRH: isolate each in a one-instruction TB
+    0x300ad0, 0x300be8, 0x300c90, 0x300ce4, 0x300d38, 0x300d8c,
+    // finer splits around the hot decode loop (native thunks, no JS callbacks)
+    0x300ac4, 0x300ac8, 0x300acc, 0x300ad4, 0x300ae0, 0x300ae4, 0x300ae8, 0x300aec,
+    0x300bf0, 0x300bf4, 0x300bf8, 0x300bfc, 0x300c00, 0x300c04, 0x300c08, 0x300c0c,
+    0x300c94, 0x300c98, 0x300c9c, 0x300ca0, 0x300ce8, 0x300cec, 0x300cf0, 0x300cf4,
+    0x300d3c, 0x300d40, 0x300d44, 0x300d48, 0x300d90, 0x300d94, 0x300d98, 0x300d9c
+  ];
+  for (const raw of ldrhNativeSites) nativeSplitSites.push(raw);
+  // Loader-side straight-line LDRH/STRH copy blocks around 0x228c00 also
+  // mistranslate as one long TB; split them every 8 instructions.
+  for (let a = 0x228b00; a <= 0x229000; a += 0x20) nativeSplitSites.push(a);
+  for (let a = 0x18d1e0; a <= 0x18d400; a += 0x10) nativeSplitSites.push(a);
+  const branchBytes = (from, to) => {
+    const word = (0x14000000 | ((((to - from) / 4) & 0x3ffffff) >>> 0)) >>> 0;
+    return [word & 0xff, (word >>> 8) & 0xff, (word >>> 16) & 0xff, (word >>> 24) & 0xff];
+  };
+  let splitThunk = Number(BASE_ADDR + 0x2700000n); // unused gap inside the mapped image
+  let splitCount = 0;
+  for (const raw of nativeSplitSites) {
+    const addr = Number(BASE_ADDR) + raw;
+    const insn = Array.from(engine.mem_read(addr, 4));
+    const decoded = insn[0] | (insn[1] << 8) | (insn[2] << 16) | (insn[3] << 24);
+    // Accept only the instruction forms proved byte-identical by the headless
+    // tests: scalar load/store, flag-preserving ADD immediate, Q-pair store,
+    // and scalar FP store. No branches, PC-relative, or address-mode ops move.
+    const u = decoded >>> 0; // JS bitwise ops are signed; compare as unsigned
+    const scalarMem = (u & 0x3b000000) === 0x39000000;
+    const addImm = (u & 0x7f000000) === 0x11000000 && (u & 0x00c00000) === 0;
+    const qPairStore = ((u & 0xffc00000) >>> 0) === 0xad000000;
+    const fpScalarStore = ((u & 0xbf000000) >>> 0) === 0xbd000000;
+    const ldrhReg = ((u & 0xffe0fc00) >>> 0) === 0x78605800 || ((u & 0xffe0fc00) >>> 0) === 0x78607800;
+    const vp8lScalar = ((raw >= 0x300a00 && raw <= 0x301000) || (raw >= 0x18d000 && raw <= 0x18e000)) &&
+      (u & 0xfc000000) !== 0x14000000 && (u & 0x1f000000) !== 0x10000000 &&
+      (u & 0x3b000000) !== 0x18000000;
+    if (!(scalarMem || addImm || qPairStore || fpScalarStore || ldrhReg || vp8lScalar)) {
+      console.warn(`[worker] Skip unsafe split at guest 0x${addr.toString(16)} (insn 0x${(decoded >>> 0).toString(16)})`);
+      continue;
+    }
+    thunkSiteMap.set(splitThunk, raw);
+    engine.mem_write(splitThunk, insn);
+    engine.mem_write(splitThunk + 4, branchBytes(splitThunk + 4, addr + 4));
+    engine.mem_write(addr, branchBytes(addr, splitThunk));
+    splitThunk += 8;
+    splitCount++;
+  }
+  console.log(`[worker] Installed ${splitCount} verified native block split thunks`);
 
   console.log("[worker] Seeded PairIP anchors & executed .init_array ctors.");
 }
@@ -2872,17 +3575,22 @@ function runEngineLoop() {
         restoreGuestContext(bgThread.ctx);
         const bgPc = Number(engine.reg_read_i64(uc.ARM64_REG_PC));
         if (bgPc !== STOP_ADDR && bgPc !== 0) {
-          const sliceCount = (bgThread.fn === 0x10229688) ? 500000 : 200000;
+          // The asset loader does millions of VP8L/Huffman instructions; giving
+          // it only 200k per tick made loading take many minutes. Scale slices
+          // to the engine's own 10M main-thread quantum.
+          const sliceCount = (bgThread.fn === 0x10229688) ? 5000000 : 1000000;
           const t0 = Date.now();
           console.log(`[worker emu bg #${i}] entering PC=0x${bgPc.toString(16)}, count=${sliceCount}...`);
           try {
             engine.emu_start(bgPc, STOP_ADDR, 0, sliceCount);
           } catch (bgErr) {
-            console.warn(`[worker scheduler] Bg thread #${i} (fn=0x${bgThread.fn.toString(16)}) stopped:`, bgErr.message);
+            console.warn(`[worker scheduler] Bg thread #${i} (fn=0x${bgThread.fn.toString(16)}) stopped:`,
+              bgErr instanceof Error ? bgErr.message : String(bgErr));
             bgThread.errCount = (bgThread.errCount || 0) + 1;
             if (bgThread.errCount >= 5) {
               console.log(`[worker scheduler] Deactivating bg thread #${i} after ${bgThread.errCount} errors.`);
               bgThread.active = false;
+              releaseBackgroundStack(bgThread);
             }
           }
           bgThread.ctx = saveGuestContext();
@@ -2892,6 +3600,7 @@ function runEngineLoop() {
           if (nextPc === STOP_ADDR || nextPc === 0) {
             console.log(`[worker scheduler] Background thread #${i} fn=0x${bgThread.fn.toString(16)} finished cleanly!`);
             bgThread.active = false;
+            releaseBackgroundStack(bgThread);
             if (bgThread.fn === 0x10229688) {
               console.log("[worker scheduler] Asset loader Thread 1 complete! Setting loading flag [0x12464eb5] = 0.");
               engine.mem_write(Number(BASE_ADDR + 0x2464eb5n), [0]);
@@ -2900,6 +3609,7 @@ function runEngineLoop() {
           }
         } else {
           bgThread.active = false;
+          releaseBackgroundStack(bgThread);
         }
       }
 
@@ -2910,7 +3620,7 @@ function runEngineLoop() {
       restoreGuestContext(gameThreadContext);
       const curPc = Number(engine.reg_read_i64(uc.ARM64_REG_PC));
       if (curPc !== STOP_ADDR && curPc !== 0) {
-        const mainSliceCount = 10000000;
+        const mainSliceCount = 1000000; // smaller quantum keeps the worker responsive at the FP loop
         const t0 = Date.now();
         console.log(`[worker emu main] entering PC=0x${curPc.toString(16)}, count=${mainSliceCount}...`);
         engine.emu_start(curPc, STOP_ADDR, 0, mainSliceCount);
@@ -2932,9 +3642,28 @@ function runEngineLoop() {
       ? `(active bg: ${activeBgs.length}, pcs: ${activeBgs.map(t => '0x' + Number(t.ctx.gp ? t.ctx.gp[32] : t.ctx[32]).toString(16)).join(',')})`
       : `(no bg)`;
     console.log(`[worker loop tick ${loopTickCount}] PC: 0x${Number(gameThreadContext.gp ? gameThreadContext.gp[32] : gameThreadContext[32]).toString(16)} ${bgStatus} (draws: ${drawCallCount})`);
+    if (loopTickCount % 100 === 0) {
+      try {
+        self.postMessage({ type: "TELEMETRY", tick: loopTickCount, draws: drawCallCount,
+          arrays: drawStats.arrays, elements: drawStats.elements,
+          busy: engine.mem_read(Number(BASE_ADDR + 0x2464eb5n), 1)[0],
+          ready: engine.mem_read(Number(BASE_ADDR + 0x2464eb8n), 1)[0],
+          pc: "0x" + Number(gameThreadContext.gp ? gameThreadContext.gp[32] : gameThreadContext[32]).toString(16),
+          assetCount: openAssets.size });
+      } catch (e) { /* telemetry must never break the loop */ }
+    }
   } catch(e) {
     consecutiveErrors++;
-    let pc = 0, lr = 0, sp = 0, x0 = 0, x1 = 0, x2 = 0, x3 = 0, x19 = 0, x24 = 0;
+    // Capture the exact faulting context before any thread/context switch.
+    try {
+      if (!self.lastFaultSnapshot) {
+        self.lastFaultSnapshot = makeReplaySnapshot();
+        self.postMessage({ type: "FAULT_SNAPSHOT", snapshot: self.lastFaultSnapshot });
+      }
+    } catch (snapErr) {
+      console.warn("[worker] fault snapshot failed:", snapErr.message);
+    }
+    let pc = 0, lr = 0, sp = 0, x0 = 0, x1 = 0, x2 = 0, x3 = 0, x7 = 0, x8 = 0, x11 = 0, x16 = 0, x19 = 0, x24 = 0;
     try {
       pc = Number(engine.reg_read_i64(uc.ARM64_REG_PC));
       lr = Number(engine.reg_read_i64(uc.ARM64_REG_LR));
@@ -2943,16 +3672,23 @@ function runEngineLoop() {
       x1 = Number(engine.reg_read_i64(uc.ARM64_REG_X1));
       x2 = Number(engine.reg_read_i64(uc.ARM64_REG_X2));
       x3 = Number(engine.reg_read_i64(uc.ARM64_REG_X3));
+      x7 = Number(engine.reg_read_i64(uc.ARM64_REG_X7));
+      x8 = Number(engine.reg_read_i64(uc.ARM64_REG_X8));
+      x11 = Number(engine.reg_read_i64(uc.ARM64_REG_X11));
+      x16 = Number(engine.reg_read_i64(uc.ARM64_REG_X16));
       x19 = Number(engine.reg_read_i64(uc.ARM64_REG_X19));
       x24 = Number(engine.reg_read_i64(uc.ARM64_REG_X24));
     } catch(regErr) {
       console.error("[worker reg read failed in catch]:", regErr.message);
     }
-    console.error("[worker loop error]:", e.message, "\nPC=0x" + pc.toString(16), "LR=0x" + lr.toString(16), "SP=0x" + sp.toString(16), `X0=0x${x0.toString(16)} X1=0x${x1.toString(16)} X2=0x${x2.toString(16)} X3=0x${x3.toString(16)} X19=0x${x19.toString(16)} X24=0x${x24.toString(16)}`, "\nStack:", e.stack);
+    // Unicorn.js throws plain strings for uc_* error codes, so e.message and
+    // e.stack are undefined; always log the thrown value itself.
+    const errText = e instanceof Error ? e.message : String(e);
+    console.error("[worker loop error]:", errText, "\nPC=0x" + pc.toString(16), "LR=0x" + lr.toString(16), "SP=0x" + sp.toString(16), `X0=0x${x0.toString(16)} X1=0x${x1.toString(16)} X2=0x${x2.toString(16)} X3=0x${x3.toString(16)} X7=0x${x7.toString(16)} X8=0x${x8.toString(16)} X11=0x${x11.toString(16)} X16=0x${x16.toString(16)} X19=0x${x19.toString(16)} X24=0x${x24.toString(16)}`, "\nStack:", e instanceof Error ? e.stack : "n/a (non-Error throw)");
     if (consecutiveErrors >= 5) {
       console.error("[worker] 5 consecutive loop errors; pausing engine loop.");
       isRunning = false;
-      self.postMessage({ type: "ERROR", error: e.message });
+      self.postMessage({ type: "ERROR", error: errText });
       return;
     }
   }

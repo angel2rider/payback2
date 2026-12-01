@@ -1,7 +1,10 @@
 import fs from "fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import MUnicorn from "@alexaltea/unicorn-js/aarch64";
 
-const SO_PATH = "/Users/thegt/Downloads/payback/web/engine/libpayback2.so";
+const WEB_DIR = path.dirname(fileURLToPath(import.meta.url));
+const SO_PATH = path.join(WEB_DIR, "engine", "libpayback2.so");
 const BASE_ADDR = 0x10000000n;
 const TRAMPOLINE_BASE = 0x71000000;
 let nextTramp = TRAMPOLINE_BASE;

@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>Payback 2 — statically translated scene</title>
+  <style>
+    body { background:#0d1117; color:#c9d1d9; font:14px/1.5 ui-monospace,monospace; margin:0; padding:20px; }
+    h1 { font-size:18px; color:#58a6ff; margin:0 0 8px; }
+    #note { color:#8b949e; margin-bottom:12px; }
+    #toolbar { display:flex; align-items:center; flex-wrap:wrap; column-gap:16px; }
+    #status { font-weight:bold; margin:12px 0; }
+    #status.ok { color:#3fb950; }
+    #status.bad { color:#f85149; }
+    #status.pending { color:#d29922; }
+    #stage { color:#d29922; margin-bottom:4px; }
+    canvas { display:block; margin:12px 0; background:#000; border:1px solid #30363d;
+             max-width:100%; height:auto; image-rendering:auto; touch-action:none; }
+    #frames { color:#8b949e; }
+    #desktop-controls { padding:7px 12px;
+      background:#1f6feb; color:#fff; border:1px solid #58a6ff; border-radius:6px;
+      cursor:pointer; font:inherit; }
+    #desktop-controls[hidden] { display:none; }
+    #desktop-controls.active { background:#238636; border-color:#3fb950; }
+    #log { background:#010409; border:1px solid #30363d; padding:12px; height:50vh;
+           overflow:auto; white-space:pre-wrap; }
+    a { color:#58a6ff; }
+  </style>
+</head>
+<body>
+  <h1>Payback 2 — static AArch64 → WebAssembly scene</h1>
+  <div id="note">
+    Runs the translated engine from <code>wasm_translator/scene.wasm</code> through
+    <code>createSceneRuntime()</code> in strict mode with the same real Wasm, ELF,
+    maps and 1920×1080 configuration as the Node validation path. Use the in-game
+    D-pad with a mouse or touch. After the tutorials, click <strong>Enable mouse + WASD</strong>
+    to move with WASD or arrow keys. Hold the right mouse button and move to aim; left-click to fire.
+    Esc releases the mouse.
+  </div>
+  <div id="toolbar">
+    <div id="status">loading…</div>
+    <button id="desktop-controls" type="button" aria-pressed="false" hidden>Enable mouse + WASD</button>
+  </div>
+  <div id="stage">stage: loading</div>
+  <canvas id="gl" width="1920" height="1080"></canvas>
+  <div id="frames">presents: 0</div>
+  <div id="log"></div>
+  <p><a href="../index.html">← emulator-based port (default browser route)</a></p>
+  <script type="module" src="run_v2.mjs"></script>
+</body>
+</html>

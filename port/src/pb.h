@@ -103,13 +103,24 @@ void  *pb_jni_vm(void);             /* JavaVM*                           */
 uint64_t pb_jni_mint_id(void);      /* a dummy jmethodID                 */
 uint64_t pb_cur_guest_thread(void); /* guest pthread handle of caller (0 = main) */
 void    *pb_jni_native(const char *name);   /* fn registered via RegisterNatives */
-void     pb_jni_set_motion(int action, float x, float y, long long ms, long long down_ms);
-void     pb_jni_set_key(int code, int unicode, int repeat, int flags);
+enum { PB_INPUT_MAX_CONTACTS = 3 };
+typedef struct { int id; float x, y; } pb_input_contact;
+void     pb_jni_set_motion(int action, int count, const pb_input_contact *contacts,
+                           long long ms, long long down_ms);
+void     pb_jni_set_key(int action, int code, long long ms, long long down_ms);
 
 /* ---- input (main.c) ----------------------------------------------------- */
 void pb_input_attach(uint64_t game);          /* after initializeNativeCode */
 void pb_input_motion(int action, float x, float y);
 void pb_input_key(int action, int code);
+void pb_input_capture_start(void);
+void pb_input_release_all(void);
+int  pb_input_capture_key(int down, int code);
+void pb_input_capture_release_keys(void);
+void pb_input_capture_aim_button(int down);
+void pb_input_capture_aim(double dx, double dy);
+void pb_input_capture_fire(int down);
+void pb_input_capture_present(void);
 
 /* ---- loader (elf_load.c) ----------------------------------------------- */
 int   pb_load(const char *path);

@@ -5,6 +5,7 @@
  * PairIP globals and call initializeNativeCode + the lifecycle natives.
  */
 #include <inttypes.h>
+#include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,8 +62,34 @@ static void pb_setup_data_dir(void)
  * with a fake MotionEvent backed by the state in jni_env.c. */
 static uint64_t g_game_handle;
 static void *g_touch_native, *g_key_down_native, *g_key_up_native;
-static uint64_t g_motion_obj;
-static long long g_down_ms;
+static uint64_t g_motion_obj, g_key_obj;
+/* The JNI converters use shared event scratch space. Serialize AppKit and
+ * the existing PB_TAP/PB_DRAG/PB_MOVE producers through conversion. */
+static pthread_mutex_t g_input_lock = PTHREAD_MUTEX_INITIALIZER;
+static long long g_motion_down_ms;
+static long long g_key_down_ms[128];
+static pb_input_contact g_menu_contact;
+static int g_menu_down;
+
+enum { TOUCH_DOWN, TOUCH_UP, TOUCH_MOVE, TOUCH_CANCEL, TOUCH_POINTER_DOWN = 5, TOUCH_POINTER_UP };
+enum { MOVE_CONTACT, AIM_CONTACT, FIRE_CONTACT };
+enum { AIM_IDLE, AIM_INITIAL, AIM_TRACK, AIM_RELEASE_EDGE, AIM_REANCHOR };
+/* Android KeyEvent codes for the capture bindings. */
+enum { KEY_UP = 19, KEY_DOWN, KEY_LEFT, KEY_RIGHT,
+       KEY_A = 29, KEY_D = 32, KEY_S = 47, KEY_W = 51 };
+
+static int g_capture;
+static pb_input_contact g_contacts[PB_INPUT_MAX_CONTACTS];
+static int g_contact_count;
+static uint8_t g_movement_keys[KEY_W + 1];
+static int g_move_pending;
+static double g_aim_x, g_aim_y;  /* Desired surface point, including subpixels. */
+static int g_aim_stage;
+
+/* Virtual contact positions in the engine's 1920×1080 HUD. */
+static const int move_x = 194, move_y = 862;
+static const int aim_x = 1734, aim_y = 678;
+static const int fire_x = 1702, fire_y = 862;
 
 static long long pb_mono_ms_now(void)
 {
@@ -86,6 +113,7 @@ void pb_input_attach(uint64_t game)
     void *reg_touch = pb_jni_native("onTouchEventNative");
     if (reg_touch) g_touch_native = reg_touch;
     g_motion_obj = pb_jni_new_object("android/view/MotionEvent");
+    g_key_obj = pb_jni_new_object("android/view/KeyEvent");
     const uint64_t *cb = (const uint64_t *)(uintptr_t)(game + 0xb8);
     pb_log("[input] game=%#llx onTouchEvent=%p onKeyDown=%p onKeyUp=%p\n",
            (unsigned long long)game, (void *)(uintptr_t)cb[0],
@@ -100,18 +128,38 @@ void pb_input_attach(uint64_t game)
            (unsigned long long)g_motion_obj, reg_touch);
 }
 
-/* Android MotionEvent actions: DOWN 0, UP 1, MOVE 2, CANCEL 3, HOVER 7 */
-void pb_input_motion(int action, float x, float y)
+/* Called with g_input_lock: the event is copied by the native callback
+ * before the JNI state is reused. */
+static void pb_send_motion(int action, int count, const pb_input_contact *contacts)
 {
     if (!g_touch_native || !g_game_handle) return;
     long long now = pb_mono_ms_now();
-    if (action == 0 || g_down_ms == 0) g_down_ms = now;
-    pb_jni_set_motion(action, x, y, now, g_down_ms);
+    if (action == TOUCH_DOWN || g_motion_down_ms == 0) g_motion_down_ms = now;
+    pb_jni_set_motion(action, count, contacts, now, g_motion_down_ms);
     int r = ((int (*)(void *, void *, uint64_t, uint64_t))g_touch_native)(
                 pb_jni_env(), (void *)(uintptr_t)0x60200010,
                 g_game_handle, g_motion_obj);
-    if (getenv("PB_INPUT_LOG"))
-        pb_log("[input] motion action=%d x=%.1f y=%.1f -> %d\n", action, x, y, r);
+    if (getenv("PB_INPUT_LOG")) {
+        int index = action >> 8;
+        const pb_input_contact *point = &contacts[index];
+        pb_log("[input] motion action=%d index=%d count=%d id=%d x=%.1f y=%.1f -> %d\n",
+               action & 0xff, index, count, point->id, point->x, point->y, r);
+    }
+    if (action == TOUCH_UP || action == TOUCH_CANCEL) g_motion_down_ms = 0;
+}
+
+/* Ordinary clicks and the existing scripted single-pointer route. Relative
+ * controls own their contacts only for the duration of capture. */
+void pb_input_motion(int action, float x, float y)
+{
+    pthread_mutex_lock(&g_input_lock);
+    if (!g_capture) {
+        g_menu_contact = (pb_input_contact){0, x, y};
+        if (action == TOUCH_DOWN) g_menu_down = 1;
+        if (action == TOUCH_UP || action == TOUCH_CANCEL) g_menu_down = 0;
+        pb_send_motion(action, 1, &g_menu_contact);
+    }
+    pthread_mutex_unlock(&g_input_lock);
 }
 
 /* Android KeyEvent actions: DOWN 0, UP 1 */
@@ -119,14 +167,216 @@ void pb_input_key(int action, int code)
 {
     void *fn = action == 0 ? g_key_down_native : g_key_up_native;
     if (!fn || !g_game_handle) return;
+    pthread_mutex_lock(&g_input_lock);
     long long now = pb_mono_ms_now();
-    if (action == 0) g_down_ms = now;
-    pb_jni_set_key(code, 0, 0, 0);
+    long long down_ms = now;
+    if ((unsigned)code < sizeof g_key_down_ms / sizeof g_key_down_ms[0]) {
+        if (action == 0) g_key_down_ms[code] = now;
+        if (g_key_down_ms[code]) down_ms = g_key_down_ms[code];
+        if (action == 1) g_key_down_ms[code] = 0;
+    }
+    pb_jni_set_key(action, code, now, down_ms);
     int r = ((int (*)(void *, void *, uint64_t, uint64_t))fn)(
                 pb_jni_env(), (void *)(uintptr_t)0x60200010,
-                g_game_handle, g_motion_obj);
+                g_game_handle, g_key_obj);
     if (getenv("PB_INPUT_LOG"))
         pb_log("[input] key action=%d code=%d -> %d\n", action, code, r);
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+static int pb_contact_index(int id)
+{
+    for (int i = 0; i < g_contact_count; i++) {
+        if (g_contacts[i].id == id) return i;
+    }
+    return -1;
+}
+
+static void pb_contact_down(int id, float x, float y)
+{
+    if (pb_contact_index(id) >= 0 || g_contact_count == PB_INPUT_MAX_CONTACTS) return;
+    int index = g_contact_count++;
+    g_contacts[index] = (pb_input_contact){id, x, y};
+    int action = index ? TOUCH_POINTER_DOWN | (index << 8) : TOUCH_DOWN;
+    pb_send_motion(action, g_contact_count, g_contacts);
+}
+
+static void pb_contact_up(int index)
+{
+    int action = g_contact_count > 1 ? TOUCH_POINTER_UP | (index << 8) : TOUCH_UP;
+    pb_send_motion(action, g_contact_count, g_contacts);
+    g_contact_count--;
+    memmove(&g_contacts[index], &g_contacts[index + 1],
+            (size_t)(g_contact_count - index) * sizeof(g_contacts[0]));
+}
+
+static void pb_contact_move(int index, float x, float y)
+{
+    pb_input_contact *point = &g_contacts[index];
+    if (point->x == x && point->y == y) return;
+    point->x = x;
+    point->y = y;
+    pb_send_motion(TOUCH_MOVE, g_contact_count, g_contacts);
+}
+
+static void pb_cancel_menu_contact(void)
+{
+    if (!g_menu_down) return;
+    pb_send_motion(TOUCH_CANCEL, 1, &g_menu_contact);
+    g_menu_down = 0;
+}
+
+void pb_input_capture_start(void)
+{
+    pthread_mutex_lock(&g_input_lock);
+    pb_cancel_menu_contact();
+    g_capture = 1;
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+void pb_input_release_all(void)
+{
+    pthread_mutex_lock(&g_input_lock);
+    while (g_contact_count > 0) pb_contact_up(g_contact_count - 1);
+    pb_cancel_menu_contact();
+    memset(g_movement_keys, 0, sizeof g_movement_keys);
+    g_move_pending = 0;
+    g_aim_stage = AIM_IDLE;
+    g_capture = 0;
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+static void pb_update_movement(void)
+{
+    int left = g_movement_keys[KEY_A] || g_movement_keys[KEY_LEFT];
+    int right = g_movement_keys[KEY_D] || g_movement_keys[KEY_RIGHT];
+    int up = g_movement_keys[KEY_W] || g_movement_keys[KEY_UP];
+    int down = g_movement_keys[KEY_S] || g_movement_keys[KEY_DOWN];
+    int index = pb_contact_index(MOVE_CONTACT);
+    if (!(left || right || up || down)) {
+        if (index >= 0) pb_contact_up(index);
+        g_move_pending = 0;
+    } else if (index < 0) {
+        pb_contact_down(MOVE_CONTACT, move_x, move_y);
+        g_move_pending = 1;  /* Down at the center gets its own present. */
+    } else if (!g_move_pending) {
+        int x = right - left, y = down - up;
+        double scale = x && y ? M_SQRT1_2 : 1;
+        int y_radius = down && !(up || left || right) ? 205 : 207;
+        pb_contact_move(index, round(move_x + 189 * x * scale),
+                        round(move_y + y_radius * y * scale));
+    }
+}
+
+int pb_input_capture_key(int down, int code)
+{
+    switch (code) {
+        case KEY_A: case KEY_D: case KEY_S: case KEY_W:
+        case KEY_LEFT: case KEY_RIGHT: case KEY_DOWN: case KEY_UP: break;
+        default: return 0;
+    }
+    pthread_mutex_lock(&g_input_lock);
+    if (g_capture && g_movement_keys[code] != (down != 0)) {
+        g_movement_keys[code] = down != 0;
+        pb_update_movement();
+    }
+    pthread_mutex_unlock(&g_input_lock);
+    return 1;
+}
+
+void pb_input_capture_release_keys(void)
+{
+    pthread_mutex_lock(&g_input_lock);
+    if (g_capture) {
+        memset(g_movement_keys, 0, sizeof g_movement_keys);
+        pb_update_movement();
+    }
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+void pb_input_capture_aim_button(int down)
+{
+    pthread_mutex_lock(&g_input_lock);
+    if (g_capture) {
+        if (down && g_aim_stage == AIM_IDLE) {
+            g_aim_x = aim_x;
+            g_aim_y = aim_y;
+            pb_contact_down(AIM_CONTACT, aim_x, aim_y);
+            g_aim_stage = AIM_INITIAL;
+        } else if (!down) {
+            int index = pb_contact_index(AIM_CONTACT);
+            if (index >= 0) pb_contact_up(index);
+            g_aim_stage = AIM_IDLE;
+        }
+    }
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+static void pb_update_aim_target(void)
+{
+    double x = fmax(0, fmin(pb_win_w() - 1, g_aim_x));
+    double y = fmax(0, fmin(pb_win_h() - 1, g_aim_y));
+    pb_contact_move(pb_contact_index(AIM_CONTACT), round(x), round(y));
+    if (x != g_aim_x || y != g_aim_y) g_aim_stage = AIM_RELEASE_EDGE;
+}
+
+void pb_input_capture_aim(double dx, double dy)
+{
+    if (!isfinite(dx)) dx = 0;
+    if (!isfinite(dy)) dy = 0;
+    if (!dx && !dy) return;
+    pthread_mutex_lock(&g_input_lock);
+    if (g_aim_stage != AIM_IDLE) {
+        g_aim_x += dx;
+        g_aim_y += dy;
+        if (g_aim_stage == AIM_TRACK) pb_update_aim_target();
+    }
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+void pb_input_capture_fire(int down)
+{
+    pthread_mutex_lock(&g_input_lock);
+    if (g_capture) {
+        if (down) {
+            pb_contact_down(FIRE_CONTACT, fire_x, fire_y);
+        } else {
+            int index = pb_contact_index(FIRE_CONTACT);
+            if (index >= 0) pb_contact_up(index);
+        }
+    }
+    pthread_mutex_unlock(&g_input_lock);
+}
+
+static void pb_present_aim(void)
+{
+    if (g_aim_stage == AIM_RELEASE_EDGE) {
+        int index = pb_contact_index(AIM_CONTACT);
+        /* Carry the unconsumed motion across edge MOVE, UP and anchor DOWN. */
+        g_aim_x = aim_x + (g_aim_x - g_contacts[index].x);
+        g_aim_y = aim_y + (g_aim_y - g_contacts[index].y);
+        pb_contact_up(index);
+        g_aim_stage = AIM_REANCHOR;
+    } else if (g_aim_stage == AIM_REANCHOR) {
+        pb_contact_down(AIM_CONTACT, aim_x, aim_y);
+        g_aim_stage = AIM_INITIAL;
+    } else if (g_aim_stage == AIM_INITIAL) {
+        g_aim_stage = AIM_TRACK;
+        pb_update_aim_target();
+    }
+}
+
+void pb_input_capture_present(void)
+{
+    pthread_mutex_lock(&g_input_lock);
+    if (g_capture) {
+        if (g_move_pending) {
+            g_move_pending = 0;
+            pb_update_movement();
+        }
+        pb_present_aim();
+    }
+    pthread_mutex_unlock(&g_input_lock);
 }
 
 /* PB_TAP=<sec>:<x>:<y>[,<sec>:<x>:<y>...] — synthetic taps for testing. */

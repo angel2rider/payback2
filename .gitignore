@@ -21,3 +21,24 @@ web/node_modules/
 
 # Large screenshots / debug images
 *.png
+
+# Generated translator artifacts: rebuild from sources; derived game code stays local
+wasm_translator/*.wasm
+wasm_translator/*.bin
+wasm_translator/*.json
+wasm_translator/*.bak
+
+# Local scratch, saves, diagnostics and dependencies
+.pblinux/
+save_native/
+node_modules/
+web/*_snapshot.json
+web/telemetry.json
+web/*.patch
+web/asm_engine_worker.js
+web/apply_patch.py
+web/auto_fault*.json
+web/live_fault*.json
+web/translated/lifecycle.wasm
+web/translated/symbol_map.json
+node_modules

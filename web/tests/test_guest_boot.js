@@ -4,9 +4,12 @@
  */
 
 import fs from "fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import MUnicorn from "@alexaltea/unicorn-js/aarch64";
 
-const SO_PATH = "/Users/thegt/Downloads/payback/web/engine/libpayback2.so";
+const WEB_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const SO_PATH = path.join(WEB_DIR, "engine", "libpayback2.so");
 const BASE_ADDR = 0x10000000n;
 const TRAMPOLINE_BASE = 0x50000000;
 const STACK_BASE = 0x70000000;
@@ -434,7 +437,7 @@ async function main() {
     const mode = Number(e.reg_read_i64(uc.ARM64_REG_X2));
     console.log(`[asset] AAssetManager_open("${path}", mode=${mode})`);
 
-    const fullPath = `/Users/thegt/Downloads/payback/web/assets/${path}`;
+    const fullPath = `${WEB_DIR}/assets/${path}`;
     if (fs.existsSync(fullPath)) {
       const fileBytes = fs.readFileSync(fullPath);
       const handle = nextAssetHandle;
@@ -768,7 +771,7 @@ async function main() {
       console.log(`[file] fopen("${cleanPath}", "${mode}") -> user data`);
       if (mode.includes("r")) return 0;
     }
-    const fullPath = `/Users/thegt/Downloads/payback/web/assets/${cleanPath}`;
+    const fullPath = `${WEB_DIR}/assets/${cleanPath}`;
     if (fs.existsSync(fullPath)) {
       const fileBytes = fs.readFileSync(fullPath);
       const handle = nextFileHandle;

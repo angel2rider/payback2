@@ -2,7 +2,7 @@ import unittest
 import os
 import subprocess
 
-BASE_DIR = "/Users/thegt/Downloads/payback"
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 class TestWebPipeline(unittest.TestCase):
     def test_web_index_exists(self):
@@ -20,6 +20,10 @@ class TestWebPipeline(unittest.TestCase):
             "vfs.js",
             "engine_bridge.js",
             "wasm_engine_worker.js",
+            "gles_bridge.js",
+            "input_bridge.js",
+            "math_bridge.js",
+            "client_index_bridge.js",
             "app.js"
         ]
         for mod in modules:
