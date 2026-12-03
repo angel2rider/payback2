@@ -39,12 +39,20 @@ Notes that matter for anyone extending this:
   samples** during the menu route and match entry (live probe
   `/tmp/pbtools/audio_fire.mjs`), i.e. real audio crosses mixer -> Enqueue ->
   ring -> worklet.
-- **In-match audio is still silent, and that is an engine-side finding, not a
-  transport bug.** With the match genuinely running (canvas luma rising 26 -> 65,
+- **RETRACTED: "in-match silence is an engine-side finding."** The measurement
+  stands as data - with the match genuinely running (canvas luma rising 26 -> 65,
   `presents` advancing, steering and fire inputs consumed) 602 further blocks
-  were enqueued and produced **zero** new non-zero samples, on every sample of a
-  30 s window. So the menu/music path mixes audio and the in-match path does
-  not; whatever gates the engine's in-match voices has not been found yet.
+  were enqueued and produced zero new non-zero samples - but the attribution does
+  not survive the next probe. The browser's own renderer is gone on this host:
+  `The AudioContext encountered an error from the audio device or the WebAudio
+  renderer.` appears ~10 s after the unlock gesture **in the menu, with no match
+  running at all** (`/tmp/pbtools/p14_ctx.mjs`: clean at +3/+6/+9 s, dead at +12
+  and stays dead). So from roughly ten seconds into any session this machine can
+  produce no WebAudio output in any state, and a silent in-match window is what
+  that predicts. Whether the engine's in-match voices mix correctly is therefore
+  **unknown, not disproven** - it cannot be tested until the host's audio devices
+  are healthy. What is proven is narrower and still solid: our PCM reaches the
+  sink at the engine's cadence while the device is alive.
 - **One lead is already dead, recorded so nobody re-chases it.** A byte at
   `[0x19e8d10]` selects between the engine's two mixers (0 -> multi-voice
   `0x1311b4`, else -> single-voice `0x130a54`), and it looked like the answer
