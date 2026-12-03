@@ -141,6 +141,46 @@ Notes that matter for anyone extending this:
   (`mov w10,#0xbe`, `mov w9,#0x400`, `mov w9,#0xffff` - sizes and format masks) and
   **no vector mixing kernel** in that range, so the actual mix runs in the guest's
   audio thread elsewhere. That is where the next read goes.
+- **The pinned-thread theory is dead, and the way it died is the useful part.**
+  Frozen `guest_pc` on a thread marked `running` is what a *parked* thread looks
+  like in this runtime, not a spinning or starved one: JSPI means a blocking libc
+  call returns a Promise and the guest stack suspends, so the PC freezes at the call
+  site while `status` stays "running" (`scene_threads.mjs:281` init, `:471`,
+  `:477` - status is only ever set to done/error/disposed). The decisive
+  discriminator is `slice_budget`, which resets only on resume (`:263`, `:357`):
+  frozen budget = genuinely not resumed, moving budget = running. Measured
+  in-match over 8 s windows on 3 runs: thread 0 frozen at 1657 with `activeDepth`
+  0 (idle by design, PC stale from boot), thread 4 `running` at
+  `pthread_cond_wait` with the budget **cycling** 2053->1872->1333->4096->240, so
+  it is woken, runs a slice, and re-parks. No thread is runnable-but-unpicked, and
+  there is no re-pick step to fix: slices are granted by resolving a suspension
+  promise, and a suspended Wasm stack has no due work.
+- **Names came from the runtime's own table, not ELF guessing.** The ELF PLT order
+  is misleading here, so the PCs were resolved through
+  `runtime.adapter.lookup`: 0x378bb0 = pthread_cond_wait, 0x3787c0 =
+  pthread_mutex_lock, 0x37ac10 = ANativeWindow_release.
+- **Retracted: "the pthread shims are no-ops, so those threads just spin".** A
+  legacy no-op table does exist (`platform_shims.mjs:240`/`:244`), but
+  `createSceneThreadShims` (`scene_threads.mjs:591`, installed at
+  `scene_runtime.mjs:1057-1060`) overrides it, and real blocking was measured:
+  threads observed suspended for seconds inside a cond_wait/mutex_lock Promise,
+  signals waking them at t=8 s and t=11 s, mutex lock/unlock exactly balanced
+  (0x3b0ab4: 7506/7506 in 12 s), `stats.condWaitClamped` and
+  `stats.condWaitClampLog` both null - **my clock-domain clamp never fired in a
+  match**, so that fix, while a genuine bug fix, is not the music fix. Same
+  conclusion the determinism finding reached from the other direction.
+- **Where the evidence now points: upstream of the threads, on the producer side.**
+  The engine stops posting work at level entry and never completes the level-ready
+  transition (0x1916f0 plays sound id 0x20, tail 0x1c653c -> 0x1c610c with
+  w2==3; `0x1c610c` branches to its ready path only when `cmp w2,#3` holds).
+  Unarmed voices explain zeros from a mixer that is behaving correctly.
+- **That last step is INFERRED, not measured, and one measurement can settle it.**
+  There is no sound-id telemetry and no PC-hook mechanism in the runtime, so
+  "sound 0x20 never fires" is currently unfalsifiable from inside a probe. Note the
+  tension: a ~1.3-4.9 s burst *does* play at match entry, and if that burst is sound
+  id 0x20 then the level-ready transition DID fire and the producer-side theory is
+  wrong for the same reason the others were. Adding sound-id visibility to the
+  mixer path is therefore the next measurement, not another fix.
 - `audio.rms` is the *last* block's RMS, so it reads 0 whenever the most recent
   buffer happens to be silent. Use `stats.openSLQueue.pcmNonzeroSamples` and
   `pcmBlocks` (cumulative) for any "is audio flowing" question.
