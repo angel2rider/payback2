@@ -348,6 +348,25 @@ Notes that matter for anyone extending this:
   `[61131344,0,0,0,61146888,0,0,0,3,514916352,57279942]` - +0x2c != -1 (busy), field
   +0x20 = 3. So it is not "nothing was spawned": at least one voice is live, the
   spawner runs 1,274x, the render kernel runs 937x, and `out` is still 0.
+- **My third wrong-address correction, found by reading the code instead of guessing.**
+  The bank base is **0x1425c48**, not 0x1425d48: `0x13082c adrp x9,#0x1425000`;
+  `0x130830 add x9,x9,#0xc48`; `0x130834 ldrsh x8,[x8,#0xd48]` (the counter, a
+  SIGNED HALFWORD); `0x130848 add x1,x9,x8,lsl #7`. So bank = 0x1425c48 + ctr*0x80,
+  which for ctr=1 is 0x1425cc8 - I had been reading 0x1425dc8 and getting junk (0x40,
+  0x3) and nearly treating that junk as evidence. The buffer is 0x141dc42
+  (`0x13083c`), independently confirming that earlier correction was right.
+- **The live bank is fed EMPTY records, and they alias.** Reading the real bank
+  0x1425cc8: entries 0,1 point at 0x14157f0 and 0x1415830, and entries 2-11 all
+  point at the SAME record 0x1415bf0 (10 aliases), every one with len=0 and
+  st -1/0. Meanwhile the live spawner array 0x14057f0 holds 141 busy slots, 16 with
+  len>0 and real heap sample pointers. So the render kernel is handed a different,
+  empty array than the one the spawner fills - the two bases differ by exactly
+  0x10000 (0x14157f0 vs 0x14057f0).
+- **Bank is double-buffered.** 0x1309b8 shows the toggle: `x11 = x10 + ctr<<7`,
+  `x10 = x10 + (1-ctr)<<7`, with the counter re-read as i16. Five instructions
+  reference base 0x1425c48 (0x130830, 0x1308b4, 0x1309b8, 0x130ab0, 0x130c68) and
+  all five READ it; none stores an entry, so the writer caches the base across its
+  function and is not reachable by a base-address xref. That is the open question.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
