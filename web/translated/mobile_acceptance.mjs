@@ -51,6 +51,7 @@
  * Usage:
  *   node web/translated/mobile_acceptance.mjs [--profiles=id,id] [--cpu-rate=N]
  *     [--url=...] [--fps-window-ms=15000] [--boot-timeout-ms=240000]
+ *     [--session-budget-ms=28500] [--steady-fps-ms=3000] [--route-settle-ms=8000]
  * Exit code: 0 only when every selected profile passes its hard gates
  * (boot, first frame, touch route, steering consumption).
  */
