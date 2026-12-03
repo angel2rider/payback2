@@ -598,6 +598,18 @@ export function createSceneThreadShims({ threads, stats = null } = {}) {
   const mutexes = new Map();
   const mutexAttrs = new Map();
   const conds = new Map();
+  // Condition-variable clock domains.  POSIX defaults a cond var to
+  // CLOCK_REALTIME, and the guest computes its absolute deadline with
+  // clock_gettime in whatever domain the attr chose.  We serve CLOCK_REALTIME as
+  // epoch and CLOCK_MONOTONIC as uptime (scene_libc.mjs:763), so subtracting a
+  // REALTIME deadline from uptime yielded a wait of roughly fifty years and a
+  // parked worker simply never woke again - the exact "plays a burst, then goes
+  // silent forever" shape seen in-match.  The clock is therefore recorded per
+  // cond var instead of assumed.
+  const condAttrs = new Map();
+  const CLOCK_MONOTONIC = 1, CLOCK_MONOTONIC_RAW = 4;
+  const isMonoClock = (id) => id === CLOCK_MONOTONIC || id === CLOCK_MONOTONIC_RAW || id === 2;
+  const MAX_COND_WAIT_MS = 60000;
   const pipes = new Map();
   const loopers = new Map();
   const rwlocks = new Map();
@@ -869,7 +881,29 @@ export function createSceneThreadShims({ threads, stats = null } = {}) {
     pthread_mutexattr_settype: (engine) => { mutexAttrs.set(Number(engine.reg_read_i64(0)), Number(engine.reg_read_i64(1))); return I64(0); },
     pthread_mutexattr_destroy: (engine) => { mutexAttrs.delete(Number(engine.reg_read_i64(0))); return I64(0); },
 
-    pthread_cond_init: (engine) => { conds.set(Number(engine.reg_read_i64(0)), { waiters: new Set() }); return I64(0); },
+    pthread_condattr_init: (engine) => {
+      condAttrs.set(Number(engine.reg_read_i64(0)), { clock: 0 }); // CLOCK_REALTIME
+      return I64(0);
+    },
+    pthread_condattr_destroy: (engine) => { condAttrs.delete(Number(engine.reg_read_i64(0))); return I64(0); },
+    pthread_condattr_setclock: (engine) => {
+      const rec = condAttrs.get(Number(engine.reg_read_i64(0)));
+      const clock = Number(engine.reg_read_i64(1));
+      if (rec) rec.clock = clock; else condAttrs.set(Number(engine.reg_read_i64(0)), { clock });
+      return I64(0);
+    },
+    pthread_condattr_getclock: (engine) => {
+      const out = Number(engine.reg_read_i64(1));
+      if (out) writeInt(engine, out, condAttrs.get(Number(engine.reg_read_i64(0)))?.clock ?? 0, 4);
+      return I64(0);
+    },
+    pthread_cond_init: (engine) => {
+      const addr = Number(engine.reg_read_i64(0));
+      const attr = Number(engine.reg_read_i64(1));
+      const clock = attr ? (condAttrs.get(attr)?.clock ?? 0) : 0;
+      conds.set(addr, { waiters: new Set(), clock });
+      return I64(0);
+    },
     pthread_cond_destroy: (engine) => { conds.delete(Number(engine.reg_read_i64(0))); return I64(0); },
     pthread_cond_wait: (engine) => {
       const t = caller(engine);
@@ -915,11 +949,44 @@ export function createSceneThreadShims({ threads, stats = null } = {}) {
           },
         };
         c.waiters.add(w);
-        // Guest timespec is an absolute CLOCK_MONOTONIC deadline at X2.
+        // Absolute deadline at X2, in the domain the cond var was initialised
+        // with.  Comparing it against the wrong clock is not a small error: the
+        // two domains differ by the epoch, so the waiter is parked for decades
+        // and never runs again.
         const req = Number(engine.reg_read_i64(2));
         const sec = req ? Number(readInt(engine, req, 8)) : 0;
         const nsec = req ? Number(readInt(engine, req + 8, 8)) : 0;
-        const waitMs = Math.max(0, sec * 1000 + nsec / 1e6 - threads.monotonicMs());
+        let waitMs = Infinity;
+        if (req) {
+          const deadlineMs = sec * 1000 + nsec / 1e6;
+          // Which clock did the guest build this deadline with?  Epoch-scale
+          // seconds can only be CLOCK_REALTIME, and anything not explicitly
+          // monotonic defaults to REALTIME per POSIX.  Trusting the magnitude
+          // first matters because a cond var initialised without an attr cannot
+          // be told apart from one that asked for monotonic, and guessing wrong
+          // parks the waiter for decades.
+          // Magnitude decides, and it decides alone: an epoch deadline is
+          // ~1.79e9 s while an uptime deadline is tens of thousands of seconds,
+          // so the two can never be confused.  Letting the recorded attr override
+          // this was wrong - a cond var initialised with a null attr records
+          // clock 0 (REALTIME), and treating a genuinely monotonic deadline as
+          // REALTIME collapses the wait to max(0, tiny - epoch) = 0, which spins
+          // the waiter and timed out the lifecycle pipe.
+          const realtime = sec > 1e9;
+          waitMs = Math.max(0, deadlineMs - (realtime ? Date.now() : threads.monotonicMs()));
+          if (waitMs > MAX_COND_WAIT_MS) {
+            // Cap it: a wrong-domain deadline must cost one stalled tick, never
+            // dead audio.  Recorded once, with the raw number, so the guest's
+            // clock choice stays diagnosable instead of being silently absorbed.
+            if (shimStats && !shimStats.condWaitClamped) {
+              shimStats.condWaitClamped = 1;
+              shimStats.condWaitClampLog = {
+                requestedMs: Math.round(waitMs), clock: c.clock ?? 0, realtime,
+              };
+            }
+            waitMs = MAX_COND_WAIT_MS;
+          }
+        }
         stop = timer(waitMs, () => w.finish(110)); // ETIMEDOUT
       });
     },

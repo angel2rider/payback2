@@ -91,6 +91,37 @@ Notes that matter for anyone extending this:
   diffed by *when* each thread moved, not just whether it moved. The one run that
   played was not captured with timestamps - catching another at ~11% is the next
   measurement, and it is worth ~9 runs.
+- **I broke the boot gate in `3db4114` and reported it green.** The phase
+  timestamping this round used `${phase}@${ms}` strings, but
+  `validate_scene_boot.mjs:60,228` matches `phases.includes("spawn")` and
+  `("exit")` literally, so the game thread stopped being recognised and the gate
+  failed with `game-thread lifecycle pipe read timed out after 30000 ms` - a
+  timeout that looks like a hang, not like a phase-format error. I had run the
+  validator before adding the timestamps and never re-ran it after, so the green
+  in that round's report was stale. Measured properly: HEAD failed 2/2 while
+  `6b9c9f8` (pre-tracing) passed 2/2 and `b701da7` passed 2/2, bisecting it to
+  the timestamps. Fixed by keeping `phases` as plain names and putting the times
+  in a parallel `phaseMs` map; gate now `rc=0` with 0 failure evidence.
+- **Condition variables had two real clock bugs, both now fixed.** The shim had no
+  `pthread_condattr_*` handlers at all and `pthread_cond_init` dropped the attr,
+  while `pthread_cond_timedwait` compared the guest's absolute deadline against
+  `monotonicMs()`. Since POSIX defaults a cond var to CLOCK_REALTIME and the guest
+  serves REALTIME as epoch (`scene_libc.mjs:765`), a default-attr wait computed a
+  deadline roughly fifty years out - a worker that waits once never runs again,
+  which is precisely the "plays a burst, then goes silent forever" shape. Now:
+  the clock is recorded per cond var, the deadline domain is decided by
+  magnitude (epoch ~1.79e9 s vs uptime tens of thousands of s, never confusable),
+  and any wait above 60 s is clamped and recorded in `stats.condWaitClampLog` so
+  a bad guest clock costs one stalled tick instead of dead audio. My first
+  attempt at this regressed the boot gate (it let the recorded attr override
+  magnitude, collapsing monotonic deadlines to `max(0, tiny - epoch)` = 0 and
+  spinning the waiter); the magnitude-only rule is what the gate passes on.
+- **The fix is NOT yet shown to improve the music rate.** Baseline was 1 of 9
+  runs playing; after the fix it is 2 of 6. Fisher exact gives p≈0.44, so that is
+  noise, and saying "fixed" on it would repeat the mistake this document keeps
+  recording. What is proven is that two latent clock bugs are gone; what is
+  unproven is that they are the cause of the in-match silence. A clean answer
+  needs the timestamped positive control from the next section.
 - `?traceSL=1` counts every OpenSL vtable entry (`stats.openSLQueue.slCalls`)
   and costs nothing when off. Comparing that mix against the native track's
   `PB_TRACE_SL` log is the cheapest way to find which call a silent path stops

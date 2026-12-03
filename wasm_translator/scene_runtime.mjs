@@ -336,11 +336,16 @@ export async function createSceneRuntime(opts = {}) {
     const id = String(t.id);
     let rec = stats.threads.find((x) => x.id === id);
     if (!rec) { rec = { id, phases: [] }; stats.threads.push(rec); }
-    // Timestamped entries: the in-match music is a race (~1 run in 5 plays), so
-    // an unordered phase set cannot distinguish a worker that started late from
-    // one that never started.  `${phase}@${ms}` makes the two runs diffable.
-    if (!rec.phases.some((x) => String(x).split("@")[0] === phase))
-      rec.phases.push(`${phase}@${Math.round(performance.now())}`);
+    // Phase names stay plain: validate_scene_boot.mjs matches them with
+    // phases.includes("spawn"/"exit"), and suffixing a timestamp onto the string
+    // silently hid the game thread from the gate, which then reported a lifecycle
+    // timeout rather than a phase-format error.  Timings live beside them in
+    // phaseMs, which is what the race diagnosis needs anyway.
+    if (!rec.phases.includes(phase)) {
+      rec.phases.push(phase);
+      if (!rec.phaseMs) rec.phaseMs = {};
+      rec.phaseMs[phase] = Math.round(performance.now());
+    }
     if (t.tls != null) rec.tls = "0x" + BigInt(t.tls).toString(16);
     if (t.stack) {
       rec.stack = {
