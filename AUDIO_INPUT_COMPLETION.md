@@ -318,6 +318,42 @@ Notes that matter for anyone extending this:
   memory, (b) an export reporting each indirect-branch target, or (c) instrumentation
   for an address range. All three mean rebuilding scene.wasm, which this session's
   constraints forbid.
+- **RETRACTED: "the music routine never runs, so a rebuild is required."** That was
+  measured with a counter page that does not belong to me. The engine rewrites every
+  page I tried - 0x17fff000, 0x14000000, 0x10000000, 0x08000000 - within 10 s, and
+  control addresses that CANNOT execute (0x3fffffff, 0x20000000) read back exactly
+  0xFFFFFFFF. So counters must not live in guest memory at all. The translator now
+  keeps them in exported wasm i64 globals (`PB_CFG_WATCH`), alongside an optional
+  per-instruction ring (`PB_CFG_PCRING`, 16384 entries at 0x06040000). Both are
+  opt-in and the default build is byte-identical to the pin (rebuilt and verified
+  `IDENTICAL_TO_PINNED`, 6543e22b250dc554 / 22,185,933 B).
+- **MEASURED, trustworthy counts in one ~40 s session (globals, summed over all 6
+  instances):**
+    menu  0x1916f0 = 0, 0x130a54 = 0, 0x1311b4 = 0, 0x130448 = 1
+    entry 0x1916f0 = 0, 0x130a54 = 2, 0x1311b4 = 307, 0x130448 = 419
+    match 0x1916f0 = 0, 0x130a54 = 2, 0x1311b4 = 1,274, 0x130448 = 937
+  And a 20 s rAF PC histogram: 15,921 samples, 426 distinct PCs, **zero** in
+  [0x191000,0x192600) and **zero** in [0x130a00,0x130b00). Two methods now agree on
+  0x1916f0 = 0.
+- **The engine I was watching is the DEAD one.** This engine has two sound engines
+  chosen by the byte at [0x19e8d10]; in-match it reads 1, selecting the multi-voice
+  engine at **0x1311b4**, not the single-voice 0x130a54. 0x1311b4 has 243 static
+  references and is called 1,274 times in-match; 0x130a54 has 83 and is called twice
+  (menu + entry). Disassembly confirms 0x1311b4 is the spawner: it walks 256 slots
+  (`cmp x9,#0x10,lsl #12`, stride 0x40) from 0x14057f0, taking the first whose
+  `+0x2c == -1`.
+- **Spawn succeeds and a voice IS busy, yet output is still zero.** Live slot dump
+  (0x14057f0 + 0x40*slot, first 11 words) at entry and +10 s: most slots read
+  `+0x2c = 65535` (free), but in-match slot 4 reads
+  `[61131344,0,0,0,61146888,0,0,0,3,514916352,57279942]` - +0x2c != -1 (busy), field
+  +0x20 = 3. So it is not "nothing was spawned": at least one voice is live, the
+  spawner runs 1,274x, the render kernel runs 937x, and `out` is still 0.
+- **Current sharpened contradiction, stated plainly:** a busy voice + a working
+  render kernel (proven to emit real PCM when called directly with a bank) + 43/s
+  enqueues => the live multi-voice path must be mixing the wrong voice data or the
+  wrong bank. The next probe is which slot group 0x1311b4 fills (`+0x2c` at that
+  stride) versus which group 0x130448 renders, and whether the spawned voice's sample
+  pointer (+0x00/+0x10) is inside the 1,302,159-byte SoundData mapping at all.
 - `audio.rms` is the *last* block's RMS, so it reads 0 whenever the most recent
   buffer happens to be silent. Use `stats.openSLQueue.pcmNonzeroSamples` and
   `pcmBlocks` (cumulative) for any "is audio flowing" question.

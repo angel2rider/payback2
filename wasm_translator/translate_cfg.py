@@ -16,6 +16,16 @@ local branch to a WASM `br_table` state machine:
 Each block's code sets `pc` on a taken branch (or to the sequential successor)
 and branches back to the loop head.  This handles arbitrary control flow.
 """
+
+# --- watched-address counters (probe builds only) -------------------------
+# PB_CFG_WATCH="0xedd14,0x133a40" maps each address to a u32 counter at
+# 0x06060000 + i*8 so a probe can read cumulative hit counts after a match.
+_WATCH_SLOTS = {}
+_watch_env = __import__("os").environ.get("PB_CFG_WATCH")
+if _watch_env:
+    for _i, _a in enumerate(x for x in _watch_env.split(",") if x.strip()):
+        _WATCH_SLOTS[int(_a, 16)] = _i  # ordinal; G_WATCH_BASE added at use
+
 import argparse
 import re
 import struct
@@ -42,6 +52,7 @@ GPR_LOC, FLAG_LOC, FP_LOC, VEC_LOC = 10, 42, 46, 78
 # their indices (g0..31, s0..31, flags64..67, v0..31).
 G_LAST_UNKNOWN, G_UNKNOWN_COUNT, G_TRAP_PC = 100, 101, 102
 G_TLS_BASE, G_SLICE_BUDGET, G_GUEST_PC = 103, 104, 105
+G_WATCH_BASE = 106  # PB_CFG_WATCH counters: one exported i64 global per address
 BLOCK_QUANTUM = 1024
 
 
@@ -318,6 +329,35 @@ def build_cfg_body(insns, warnings, preserve_state=False, external_calls=None,
         last_branch = False
         for j in range(idx, end_idx):
             ins = insns[j]
+            if _WATCH_SLOTS and ins.address in _WATCH_SLOTS:
+                # Cumulative per-address counters (opt-in, PB_CFG_WATCH=0x..,0x..).
+                # Counted in an exported wasm GLOBAL, not guest memory: every page
+                # of the guest address space gets rewritten during a match (measured
+                # - a magic word at 0x17fff000, 0x14000000, 0x10000000 and 0x08000000
+                # is clobbered within 10 s, and impossible control addresses read
+                # back as -1), so any in-guest counter reports garbage.  The PC ring
+                # also only holds the last 16384 instructions, i.e. milliseconds of a
+                # multi-minute match, and cannot catch a one-shot call.
+                gi = G_WATCH_BASE + _WATCH_SLOTS[ins.address]
+                out += (bytes([0x23]) + T.uLeb(gi) + bytes([0x42, 0x01, 0x7c]) +
+                        bytes([0x24]) + T.uLeb(gi))  # global.get; i64.const 1; i64.add; global.set
+            if __import__("os").environ.get("PB_CFG_PCRING"):
+                # Opt-in per-instruction PC ring for probe builds only.  The
+                # single `guest_pc` global keeps just the last instruction, which
+                # cannot catch a one-shot call that happens between rAF samples;
+                # a ring can.  Layout (guest memory, fixed pages):
+                #   0x06030008  u32  write index (monotonic)
+                #   0x06040000  u32[16384]  ring of guest instruction addresses
+                # Costly by design - this is a diagnostic build, never a shipped
+                # artifact.  Index 0x06030008 sits inside the legacy trace page so
+                # nothing else in the image claims it.
+                out += (bytes([0x41]) + T.sLeb(0x06030008) + bytes([0x41]) + T.sLeb(0x06030008) +
+                        bytes([0x28, 0x02, 0x00, 0x41, 0x01, 0x6a, 0x36, 0x02, 0x00]))
+                out += (bytes([0x41]) + T.sLeb(0x06030008) + bytes([0x28, 0x02, 0x00]) +
+                        bytes([0x41]) + T.sLeb(0x3fff) + bytes([0x71]) +
+                        bytes([0x41, 0x02, 0x74]) +
+                        bytes([0x41]) + T.sLeb(0x06040000) + bytes([0x6a]) +
+                        bytes([0x41]) + T.sLeb(ins.address) + bytes([0x36, 0x02, 0x00]))
             if __import__("os").environ.get("PB_CFG_TRACE"):
                 if scene_abi:
                     out += (T.i64const(ins.address) + bytes([0x24]) +
@@ -604,6 +644,8 @@ def build_module(ranges, data, so=None, preserve_state=False,
         nglobals = max(nglobals, G_TRAP_PC + 1)
     if scene_abi:
         nglobals = max(nglobals, G_GUEST_PC + 1)
+    if _WATCH_SLOTS:
+        nglobals = max(nglobals, G_WATCH_BASE + len(_WATCH_SLOTS))
     globals_sec = T.section(6, T.vec(
         [b"\x7e\x01" + T.i64const(0) + bytes([T.END]) for _ in range(32)] +
         [b"\x7d\x01" + b"\x43" + b"\x00\x00\x00\x00" + bytes([T.END]) for _ in range(32)] +
@@ -661,6 +703,8 @@ def build_module(ranges, data, so=None, preserve_state=False,
         add_export(b"get_fp_high_bits", 0, dispatch_index + 3)
         add_export(b"set_fp_high_bits", 0, dispatch_index + 4)
         add_export(b"guest_pc", 3, G_GUEST_PC)
+        for _a, _gi in sorted(_WATCH_SLOTS.items()):
+            add_export(("watch_%x" % _a).encode(), 3, G_WATCH_BASE + _gi)
     export_sec = T.section(7, T.vec(exports))
 
     if warnings:
