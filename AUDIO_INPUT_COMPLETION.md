@@ -89,6 +89,17 @@ feeder at the true buffer duration, still capturing PCM - and says so in one
 line: `audio: no output device within 300 ms — timer sink at 2 ch @ 44100 Hz,
 1024 frames/block`. The mode is never guessed: the gate prints `sink mode:
 device|timer` and asserts the same cadence, format and PCM floors either way.
+But the timer sink is **not** a pass on its own: it proves the feeder and the
+PCM path, never device output, so the gate fails a timer run unless
+`PB_ALLOW_TIMER=1` is explicit and labels the result "feeder cadence/PCM proven;
+no device output" regardless. Both directions are verified: without the opt-in
+the gate prints `AUDIO-FAIL` and refuses to pass; with it, PASS carrying the
+note. Pacing is by absolute deadline, not a fixed sleep - a fixed sleep added
+the guest feeder's own cost to every block and drifted the cadence to 36.9/s
+against the true 43.07/s. Measured after the fix: 775 callbacks @ 43.11/s, 776
+enqueues (exactly one re-enqueue per completion plus the initial block), 0
+dropped. Device-mode output has not been re-proven since this host's CoreAudio
+wedged; the earlier device-mode numbers above stand as recorded.
 `PB_AUDIO=0` restores the old silent-object behaviour and `PB_SL_WAV=<path>`
 captures exactly the PCM handed to the device. Gate:
 `port/tests/verify_native_audio.sh`, which fails the old stub and proves itself
