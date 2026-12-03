@@ -233,6 +233,40 @@ Notes that matter for anyone extending this:
   What remains is that in-match music is silent because the guest mixes zeros
   deterministically - a guest-side engine defect, localized but not yet explained,
   and not fixable with the tracing this pinned build allows.
+- **Deep mixer RE: the mixer, resampler and queue are NOT mistranslated.** Direct
+  call `f_130448(temp, bank, 1024)` on the worker produces live PCM
+  (`[3776,3776,4032,4032,4032,4032,4096,4096]`, frac 0->26624, record retired), and
+  `out = 0.75*temp` via `0x12fd84`. Signed-8-bit fetch, Q16.16 step, sin/recip gain,
+  `uzp1`/`xtn`/clamp all behave. **The voice pool is empty**: the only records
+  present are retired leftovers (pos=end-1, len(+0x20)=0, +0x2c=-1, id=0), and 2.5 s
+  of 100 us polling across 12 slots while clicking spawns **zero** records. `0x1916f0`
+  (the sound-id-0x20 spawner, `mov w0,#0x20; mov w1,#0xac44; bl 0x130a54`) never
+  executes. So the audio stack is *idle*, not broken, and the silence is upstream in
+  the gameplay/level state machine.
+- **Three of my earlier addresses were wrong and are retracted.** The render temp is
+  **0x141dc42** (`0x130838 adrp x21,#0x141d000` + `0x1308c0 add x21,x21,#0xc42`), not
+  0x1415c42 - so every earlier probe that poisoned 0x1415c42 was measuring an
+  unrelated buffer and the "temp never touched" conclusion is void. The gate at
+  `0x14057d0` has **inverted polarity**: `0x1307d0 subs wzr,w9,#0` / `0x1307d4 csel
+  w8,w8,wzr,eq` means `w8 = (gate==0 ? mode : 0)`, so 0 is the *mixer-active* state
+  and writing 1 forces the `memset(buf,0,frames*4)` - my earlier "0x14057d0 arms
+  audio" was backwards, and the pokes were *creating* silence. Verified A/B:
+  gate=0 -> out `[1920,1920,1680,1680]` real PCM; gate=1 -> out all-zero. The active
+  bank group base is **0x1425d48 + ctr*0x80**, not 0x1425c48 (off by 0x100).
+- **Live in-match state, measured**: `[0x14057d0]=0` (active), `[0x14057e8]=2` (mode),
+  `[0x14057d8]=0`, `[0x1415c30]=0`, bank counter `1`, enqueues 43-45/s, temp zeroed
+  each block, out zero. Consistent with "nothing to mix", not "mixer broken".
+- **Retracted from the same report: the `sinkRunning` bug does not exist.** It claimed
+  `scene_runtime.mjs:1480` reads `sink.running`, which the sink lacks (so pacing
+  would fall back to `max(durMs,250)`), and recommended a fix. The sink *does* export
+  both: `bufferedFrames` is a function (`scene_audio.mjs:234`, exported `:413`) and
+  `get running()` is defined (`:414`). The key list the report quoted - `state`,
+  `reason`, `worklet`, ..., `bufferedFrames` as a *number*, no `running` - is the
+  shape of `telemetry()`, not of the sink, so it inspected the telemetry snapshot and
+  mistook it for the object. Measured pump cadence in a live match is **43.20/s**
+  (23.16 ms), not 4/s as a 250 ms fallback would give, and the report's own §5 already
+  reported 43-45 enqueues/s - which contradicts its §7. No change made; applying it
+  would have been churn on a correct line.
 - `audio.rms` is the *last* block's RMS, so it reads 0 whenever the most recent
   buffer happens to be silent. Use `stats.openSLQueue.pcmNonzeroSamples` and
   `pcmBlocks` (cumulative) for any "is audio flowing" question.
