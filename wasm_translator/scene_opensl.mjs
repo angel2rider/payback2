@@ -199,7 +199,7 @@ function iidKey(name) {
  */
 export function installSceneOpenSL({
   engine, alloc, free, register, bindTarget, interfaceIds,
-  gotSlots, onEvent, onPcm, readGuest, maxBlockBytes = 1 << 20,
+  gotSlots, onEvent, onPcm, readGuest, maxBlockBytes = 1 << 20, trace = false,
 } = {}) {
   if (!engine || typeof engine.mem_write !== "function" ||
       typeof engine.mem_read !== "function" ||
@@ -326,6 +326,10 @@ export function installSceneOpenSL({
     pcmBlocks: 0, pcmBytes: 0, pcmSamples: 0, pcmNonzeroSamples: 0,
     pcmLastRms: 0, pcmLastNonzeroRatio: 0, pcmLastFrames: 0,
     pcmReadFailures: 0,
+    // Per-method call counts, filled only when the runtime asks for them
+    // (?traceSL=1).  The in-match call mix is the cheapest way to see which
+    // OpenSL method a silent path stops reaching, so it is worth keeping.
+    slCalls: trace ? Object.create(null) : null,
   };
 
   // ---- audio format recovered from the engine's own SLDataSource -----------
@@ -765,6 +769,13 @@ export function installSceneOpenSL({
     const addr = allocate(methods.length * 8);
     methods.forEach(([method, fn], index) => {
       const name = `${label}.${method}`;
+      if (stats.slCalls) {
+        const inner = fn;
+        fn = (e) => {
+          stats.slCalls[name] = (stats.slCalls[name] || 0) + 1;
+          return inner(e);
+        };
+      }
       const target = ADDR(bindTarget(name, fn));
       if (!target) throw new Error(`bindTarget returned NULL for ${name}`);
       const prev = byAddress.get(target);

@@ -39,30 +39,38 @@ Notes that matter for anyone extending this:
   samples** during the menu route and match entry (live probe
   `/tmp/pbtools/audio_fire.mjs`), i.e. real audio crosses mixer -> Enqueue ->
   ring -> worklet.
-- **RETRACTED: "in-match silence is an engine-side finding."** The measurement
-  stands as data - with the match genuinely running (canvas luma rising 26 -> 65,
-  `presents` advancing, steering and fire inputs consumed) 602 further blocks
-  were enqueued and produced zero new non-zero samples - but the attribution does
-  not survive the next probe. The browser's own renderer is gone on this host:
-  `The AudioContext encountered an error from the audio device or the WebAudio
-  renderer.` appears ~10 s after the unlock gesture **in the menu, with no match
-  running at all** (`/tmp/pbtools/p14_ctx.mjs`: clean at +3/+6/+9 s, dead at +12
-  and stays dead). So from roughly ten seconds into any session this machine can
-  produce no WebAudio output in any state, and a silent in-match window is what
-  that predicts. Whether the engine's in-match voices mix correctly is therefore
-  **unknown, not disproven** - it cannot be tested until the host's audio devices
-  are healthy. What is proven is narrower and still solid: our PCM reaches the
-  sink at the engine's cadence while the device is alive.
-- **One lead is already dead, recorded so nobody re-chases it.** A byte at
-  `[0x19e8d10]` selects between the engine's two mixers (0 -> multi-voice
-  `0x1311b4`, else -> single-voice `0x130a54`), and it looked like the answer
-  because web pins it at 1 for the whole match. It is not: native pins it at 1
-  in-match too (`t=4..31`, `0x1`, with `[0x3a7758]` frozen at `0x96e` - the same
-  frozen shape as web) **while native is audibly playing music**, and with
-  native audio disabled the byte behaves identically. So `1` is the normal
-  in-match state, not a stuck transition, and the divergence is inside what the
-  in-match mixer produces from its voices rather than which mixer runs. Two
-  readings of that address that appeared to clear at `t=11` did not reproduce.
+- **In-match music is silent on the web track, and it is ours.** This went
+  through two wrong attributions before the measurements settled, and the wrong
+  turns are recorded below because each looked convincing.
+  What is now established, in the order it was established: the engine's
+  level-start sound *does* fire on web - cumulative `pcmNonzeroSamples` jumps
+  0 -> 168,838 (and 191,304 on a longer run) exactly at match entry - so the
+  sink, the format and the feeder are all working; and the *continuous* in-match
+  music is digital silence for at least 45 s, with `pcmBlocks` climbing
+  556 -> 2505 (43/s) the whole time (`/tmp/pbtools/p19_longmatch.mjs`).
+  Only **one** audio player exists for the entire session
+  (`SLEngineItef.CreateAudioPlayer: 1`, `/tmp/pbtools/p20_tracemix.mjs`), the
+  same object that plays menu music, so this is not a second player failing to
+  be created. The host is not the cause: a bare `AudioContext` + worklet on the
+  same origin, with none of our code loaded, runs 24 s / 8,300 render ticks with
+  state `running` and no error (`/tmp/pbtools/p15_bareosc.mjs`), and our page
+  keeps exactly one context `running` across the whole route.
+- **Retracted, twice, so nobody repeats them.** (a) "In-match silence is an
+  engine-side finding": the page printed `The AudioContext encountered an error
+  from the audio device or the WebAudio renderer` ~10 s in, which looked like a
+  dead host - but it appeared **in the menu with no match running**
+  (`/tmp/pbtools/p14_ctx.mjs`: clean at +3/+6/+9 s, dead from +12 s), and then
+  stopped reproducing entirely once the host's own CoreAudio recovered. Measured
+  properly, the context is healthy and the silence is the guest's. (b) The byte
+  at `[0x19e8d10]` selecting between the two mixers: it is 1 in-match on native
+  too, while native plays music, so it is not a stuck transition either. Note
+  this also means the earlier "the level-start sound never fires" claim was
+  wrong - it fires, at match entry, and it was the *music* that never came.
+- `?traceSL=1` counts every OpenSL vtable entry (`stats.openSLQueue.slCalls`)
+  and costs nothing when off. Comparing that mix against the native track's
+  `PB_TRACE_SL` log is the cheapest way to find which call a silent path stops
+  reaching; the in-match mix so far is `Enqueue` only, one player, no new
+  interface queries.
 - `audio.rms` is the *last* block's RMS, so it reads 0 whenever the most recent
   buffer happens to be silent. Use `stats.openSLQueue.pcmNonzeroSamples` and
   `pcmBlocks` (cumulative) for any "is audio flowing" question.
