@@ -723,6 +723,17 @@ export function installSceneOpenSL({
     stats.enqueues++;
     // a[1] = buffer address, a[2] = size in bytes (verified at img+0xeb730).
     const block = captureBlock(a[1], a[2]);
+    // Who is enqueuing?  x30 at entry is the guest return address, so this names
+    // the exact mixer call site that drives playback.  Native plays music and web
+    // does not despite an identical OpenSL call mix, so the remaining candidate is
+    // a *different mixer* running, and the caller PC settles that in one run
+    // instead of another round of guessing at the fork byte.
+    try {
+      const ra = Number(engine.reg_read_i64(30)) >>> 0;
+      if (!stats.enqueueCallers) stats.enqueueCallers = Object.create(null);
+      const key = "0x" + ra.toString(16);
+      stats.enqueueCallers[key] = (stats.enqueueCallers[key] || 0) + 1;
+    } catch { /* return address unavailable; counting is best-effort */ }
     event("Enqueue", { bytes: String(a[2]),
       nonzero: block ? Number(stats.pcmLastNonzeroRatio.toFixed(6)) : null,
       rms: block ? Number(stats.pcmLastRms.toFixed(6)) : null });

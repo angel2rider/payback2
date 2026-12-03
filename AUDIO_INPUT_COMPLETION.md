@@ -91,6 +91,33 @@ Notes that matter for anyone extending this:
   guest mixer is being called at 43 blocks/s and is handed a buffer full of
   zeros; native, same call mix, fills it. That points inside the guest's voice
   state, which is the next thing to read rather than another thing to guess.
+- **The in-match mixer has no voices because nothing audio arrives in-match.**
+  With `?traceAssets=1` recording every open with the length we serve
+  (`/tmp/pbtools/p28_assets2.mjs`, 136 opens): MENU 93 opens, MATCH 136 total with
+  43 fresh, and every single fresh open is a **texture or geometry** file -
+  `Opaque_Diff_0..5.amct`, `ObjVertData.dat`, `ObjSkinnedTriData.dat` and friends.
+  Not one audio file is opened during a match, and there are **0 zero-length
+  assets**, so this is not a music file being served short or empty. The whole
+  install supplies exactly one audio asset, `Data/Additional/SoundData.dat`
+  (1,302,159 B), so in-match music is mixed from data decoded out of that one
+  file rather than streamed per track - which fits the frozen read counter.
+- **Prime suspect, from the repo's own handoff doc: the `SoundData` serializer
+  still stalls on web.** `WEB_PORT_HANDOFF.md:401` records the browser run
+  "timed out at tick90 while still decoding SoundData", and the extended run
+  reaching tick109 only after executing the formerly failing block's real memcpy
+  before trapping at the *next* long block entry `0x101daddc`. A serializer that
+  never finishes leaves the mixer with no voices to mix - which is exactly what we
+  measure: 43 Enqueues/s of zeros, no audio assets touched, jingle only. Since
+  those notes were written the experimental UZP1/XTN84 patches were retired in
+  favour of 16 verified scalar splits, and no serializer/UZP1 instrumentation
+  survives in the current translator, so whether that stall is actually gone is
+  now **unmeasured** - that is the next thing to check, not the mixer.
+- **Dead end worth recording: caller-PC identification does not work.** Reading
+  `x30` at `Enqueue` entry to name the mixer call site returns `0x0` on every
+  block (`stats.enqueueCallers` = `{"0x0":43}`), because translated code zeroes the
+  link register rather than preserving the return address. Naming the caller needs
+  the translator's own call tracking; `pcOf()` reports the *current* thread's PC,
+  which at Enqueue time is the pumping thread, not the mixer.
 - `audio.rms` is the *last* block's RMS, so it reads 0 whenever the most recent
   buffer happens to be silent. Use `stats.openSLQueue.pcmNonzeroSamples` and
   `pcmBlocks` (cumulative) for any "is audio flowing" question.

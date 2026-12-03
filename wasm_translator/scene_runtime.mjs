@@ -719,10 +719,22 @@ export async function createSceneRuntime(opts = {}) {
       return new TextDecoder().decode(bytes.subarray(0, end));
     };
     register("AAssetManager_fromJava", () => BigInt(L.assetManager));
+    // ?traceAssets=1 records every open with the length we then serve.  A music
+    // file that opens successfully but reports a short or zero length produces
+    // silence with no miss and no error anywhere, which is the failure mode the
+    // in-match search has to rule out before touching the mixer again.
+    const traceAssets = /[?&]traceAssets=1(&|$)/.test(globalThis.location?.search || "");
+    const noteAsset = (path, handle) => {
+      if (!traceAssets) return;
+      if (!stats.assetOpens) stats.assetOpens = [];
+      if (stats.assetOpens.length >= 512) return; // bounded: this is a trace, not a log
+      stats.assetOpens.push({ path, length: handle ? Number(vfs.length(handle)) : -1 });
+    };
     register("AAssetManager_open", (e) => {
       const path = cstr(e, 1);
       const h = vfs.open(path);
       if (!h) stats.assetMisses++;
+      noteAsset(path, h);
       return h ? BigInt(h) : 0n;
     });
     register("AAsset_getLength", (e) => BigInt(vfs.length(num(e.reg_read_i64(0)))));
