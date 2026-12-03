@@ -181,6 +181,25 @@ Notes that matter for anyone extending this:
   id 0x20 then the level-ready transition DID fire and the producer-side theory is
   wrong for the same reason the others were. Adding sound-id visibility to the
   mixer path is therefore the next measurement, not another fix.
+- **The producer-side "level-ready never completes" claim fails its own test.**
+  `0x1c610c` reaches `0x1c61e8` only when `cmp w2,#3` holds, and that path stores
+  `0xf0` to `[0x3a7750]` and zeroes `[0x3a7720]` - both readable from a probe. If
+  the transition never completed, `[0x3a7750]` would not be `0xf0`. Measured
+  (`/tmp/pbtools/p34_ready.mjs`): `[0x3a7750] = 0xf0` **at the menu, before any
+  match**, and still `0xf0` at +5 s and +15 s in-match. So either the ready path
+  runs before the match (making it useless as a match signal) or other code writes
+  the same word; either way **this flag cannot discriminate, and the claim that the
+  transition never fires is not established.** State words that do move:
+  `[0x3a7730]`/`[0x3a7734]` 0x8 -> 0x2 at match entry, `[0x3a7758]` 0x968 ->
+  0x96b, so the state machine does advance at entry - it just does not leave 2.
+- **What this leaves.** Everything cheap has now been eliminated by measurement:
+  asset I/O (complete), capture timing (guarded, stableHits=0), clocks/conds (clamp
+  never fired), thread scheduling (parked by design, budgets cycling), data
+  availability (voices point at 2033/2048-nonzero heap), and the mixer entry
+  surface (plumbing only, no vector kernel at 0x130a54). The remaining question -
+  whether the engine ever calls the mixer with armed voices - cannot be answered
+  from existing telemetry: there is no sound-id counter and no per-PC/argument hook
+  in the runtime. **The next step is building that hook**, not another hypothesis.
 - `audio.rms` is the *last* block's RMS, so it reads 0 whenever the most recent
   buffer happens to be silent. Use `stats.openSLQueue.pcmNonzeroSamples` and
   `pcmBlocks` (cumulative) for any "is audio flowing" question.
