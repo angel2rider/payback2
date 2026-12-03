@@ -506,16 +506,19 @@ async function openSession(profile, rate, result) {
   browser.on("disconnected", () => {
     session.disconnectedAt = Date.now();
     session.closed = true;
+    // Distinguishes "the host reaped the browser" (the ~30 s cap) from the
+    // harness closing it on purpose, so the report cannot hide a reaper kill.
+    if (!session.expectedClose) session.reapedByHost = true;
   });
   session.browser = browser;
   session.page = page;
   session.close = async () => {
+    session.expectedClose = true;
     session.closed = true;
     await browser.close().catch(() => {});
     session.durationMs = Date.now() - session.openedAt;
     result.sessions.push({ id: session.id, cpuRate: session.cpuRate,
-      durationMs: session.durationMs,
-      endedByHarness: session.disconnectedAt === null });
+      durationMs: session.durationMs, reapedByHost: !!session.reapedByHost });
   };
   return session;
 }
@@ -612,13 +615,12 @@ async function interactionPhase(profile, result, session) {
     hud: welcome?.hud ?? null, canvas: welcome?.canvas ?? null };
   // The host reaps the browser ~30 s after launch, so the interaction phase
   // works to an explicit deadline instead of discovering the cap mid-gesture.
-  const deadline = session.openedAt + (Number(options["session-budget-ms"] || 28500));
-  const remaining = () => deadline - Date.now();
-  const presentsOf = () => page.evaluate(() => window.__PB_STATIC?.provenance?.presents ?? 0);
-  // The default budget exists to finish a gesture before the ~30 s browser cap
-  // some hosts impose on headless Chrome. PB_HEADFUL=1 sessions live much
-  // longer, so the budget grows with them instead of starving the steer drag.
   const defaultBudgetMs = process.env.PB_HEADFUL === "1" ? 90000 : 28500;
+  const deadline = session.openedAt + Number(options["session-budget-ms"] || defaultBudgetMs);
+  const remaining = () => deadline - Date.now();
+  const readPresents = () => page.evaluate(() => window.__PB_STATIC?.provenance?.presents ?? 0);
+  // The budget exists to finish a gesture before the ~30 s cap this host puts on
+  // headless Chrome; PB_HEADFUL=1 sessions live longer, so the budget grows too.
   result.sessionBudgetMs = Number(options["session-budget-ms"] || defaultBudgetMs);
   result.deadlineHit = false;
 
