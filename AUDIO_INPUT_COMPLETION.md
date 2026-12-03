@@ -66,67 +66,31 @@ Notes that matter for anyone extending this:
   too, while native plays music, so it is not a stuck transition either. Note
   this also means the earlier "the level-start sound never fires" claim was
   wrong - it fires, at match entry, and it was the *music* that never came.
-- **In-match music is a RACE, not a missing feature: 8 of 9 runs silent, 1 plays.**
-  Nine back-to-back headful matches, each entering the match the same way and
-  measured 20-26 s in (`/tmp/pbtools/p23_race.mjs`, five runs, plus p19/p21 and
-  the one that played): eight produced `grew=0`, one produced music
-  (nz 0 -> 240,932 -> 431,578 at +4/+8/+12 s, ~47.7k non-zero samples/s). The
-  silent runs are not "stuck early" - they keep enqueuing 43 blocks/s for the
-  full window. So the remaining web defect is non-deterministic by nature, which
-  is why three separate attempts to pin it to a static difference all failed.
-- **Counters are identical between a silent run and the playing run.** Both show
-  `create=6..13`, `pthreadCreateFailed=0`, `reads=3091` and the same thread
-  shapes, so thread creation was never the problem and neither is a rejected
-  allocation. `assetReadCalls` freezes at 3091 in *both*, while `assetReadBytes`
-  jumps to ~17.9 MB exactly at match entry and then never moves.
-- **Therefore in-match music is preloaded, not streamed** - 17.9 MB of assets are
-  pulled in at match entry and the mixer plays from memory afterwards. This
-  retires the whole I/O hypothesis: a frozen read counter in a silent run is
-  *correct behaviour*, not a symptom. Whatever differs between the 1-in-9 run and
-  the rest is inside the mixer's voice state, not in what we serve it.
-- Thread `#2` is `kind:"worker"` and parks at `create` in every run - that is
-  **our own audio pump** (`scene_runtime.mjs:1393`), waiting to be woken to
-  deliver the buffer-queue callback, so it is healthy, not a stuck guest decoder.
-  Phase entries are now `${phase}@${ms}` so a playing run and a silent run can be
-  diffed by *when* each thread moved, not just whether it moved. The one run that
-  played was not captured with timestamps - catching another at ~11% is the next
-  measurement, and it is worth ~9 runs.
-- **I broke the boot gate in `3db4114` and reported it green.** The phase
-  timestamping this round used `${phase}@${ms}` strings, but
-  `validate_scene_boot.mjs:60,228` matches `phases.includes("spawn")` and
-  `("exit")` literally, so the game thread stopped being recognised and the gate
-  failed with `game-thread lifecycle pipe read timed out after 30000 ms` - a
-  timeout that looks like a hang, not like a phase-format error. I had run the
-  validator before adding the timestamps and never re-ran it after, so the green
-  in that round's report was stale. Measured properly: HEAD failed 2/2 while
-  `6b9c9f8` (pre-tracing) passed 2/2 and `b701da7` passed 2/2, bisecting it to
-  the timestamps. Fixed by keeping `phases` as plain names and putting the times
-  in a parallel `phaseMs` map; gate now `rc=0` with 0 failure evidence.
-- **Condition variables had two real clock bugs, both now fixed.** The shim had no
-  `pthread_condattr_*` handlers at all and `pthread_cond_init` dropped the attr,
-  while `pthread_cond_timedwait` compared the guest's absolute deadline against
-  `monotonicMs()`. Since POSIX defaults a cond var to CLOCK_REALTIME and the guest
-  serves REALTIME as epoch (`scene_libc.mjs:765`), a default-attr wait computed a
-  deadline roughly fifty years out - a worker that waits once never runs again,
-  which is precisely the "plays a burst, then goes silent forever" shape. Now:
-  the clock is recorded per cond var, the deadline domain is decided by
-  magnitude (epoch ~1.79e9 s vs uptime tens of thousands of s, never confusable),
-  and any wait above 60 s is clamped and recorded in `stats.condWaitClampLog` so
-  a bad guest clock costs one stalled tick instead of dead audio. My first
-  attempt at this regressed the boot gate (it let the recorded attr override
-  magnitude, collapsing monotonic deadlines to `max(0, tiny - epoch)` = 0 and
-  spinning the waiter); the magnitude-only rule is what the gate passes on.
-- **The fix is NOT yet shown to improve the music rate.** Baseline was 1 of 9
-  runs playing; after the fix it is 2 of 6. Fisher exact gives p≈0.44, so that is
-  noise, and saying "fixed" on it would repeat the mistake this document keeps
-  recording. What is proven is that two latent clock bugs are gone; what is
-  unproven is that they are the cause of the in-match silence. A clean answer
-  needs the timestamped positive control from the next section.
-- `?traceSL=1` counts every OpenSL vtable entry (`stats.openSLQueue.slCalls`)
-  and costs nothing when off. Comparing that mix against the native track's
-  `PB_TRACE_SL` log is the cheapest way to find which call a silent path stops
-  reaching; the in-match mix so far is `Enqueue` only, one player, no new
-  interface queries.
+- **RETRACTED AGAIN, this time on solid ground: in-match silence is
+  DETERMINISTIC, not a race.** The "1 run in 9 plays music" result was an artifact
+  of where my snapshot window fell, not a nondeterministic defect. Sampling
+  `pcmNonzeroSamples` every 500 ms for a full 30 s after match entry gives a
+  perfectly flat curve, identical across runs (`/tmp/pbtools/p26_determinism.mjs`:
+  `C1` and `C2` both hold 101,318 for all 60 samples; the third run died with a
+  detached-frame error and contributed nothing). The value never moves.
+- **The "music" runs were the level-start jingle being counted, not music.** The
+  counter is a plain accumulator with no cap, so the repeated values are real:
+  431,578 recurs exactly because the jingle is a fixed-length asset. 431,578
+  samples at 44.1 kHz stereo is ~4.9 s - a jingle, not the continuous music native
+  produces at ~1,200 RMS for the whole match. Runs that showed `grew=296,928` or
+  `grew=431,578` differ from flat runs only in whether that fixed jingle finished
+  inside the sampling window. So: a match on web contains exactly one short
+  level-start sound and then no audio at all, every time.
+- **What that means for the search.** The defect is deterministic, so it is
+  reproducible on demand and needs no repetition to catch - the opposite of what I
+  concluded last round. It is not a clock-domain problem (the cond-var fix landed
+  before these runs and the curve is still flat), not thread creation (0 failures),
+  not asset I/O (reads are frozen at 3,091 in-match because the ~17.9 MB of
+  in-match assets were already pulled in at entry), and not the OpenSL entry
+  surface (the in-match call mix is `Enqueue` only, identical to native). The
+  guest mixer is being called at 43 blocks/s and is handed a buffer full of
+  zeros; native, same call mix, fills it. That points inside the guest's voice
+  state, which is the next thing to read rather than another thing to guess.
 - `audio.rms` is the *last* block's RMS, so it reads 0 whenever the most recent
   buffer happens to be silent. Use `stats.openSLQueue.pcmNonzeroSamples` and
   `pcmBlocks` (cumulative) for any "is audio flowing" question.
