@@ -35,6 +35,7 @@ SO="$ROOT/web/engine/libpayback2.so"
 ASSETS="$ROOT/web/assets"
 
 RUN_DATA="$(mktemp -d "${TMPDIR:-/tmp}/pb_gl_data.XXXXXX")"
+DUMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pb_gl_frames.XXXXXX")"
 LOG="$(mktemp "${TMPDIR:-/tmp}/pb_gl_log.XXXXXX")"
 RUN_PID=""
 
@@ -44,7 +45,7 @@ cleanup() {
         sleep 1
         kill -KILL "$RUN_PID" 2>/dev/null
     fi
-    rm -rf "$RUN_DATA"
+    rm -rf "$RUN_DATA" "$DUMP_DIR"
 }
 trap cleanup EXIT INT TERM
 
@@ -78,6 +79,11 @@ log "-- run: PB_HOLD=$PB_NATIVE_HOLD (headless of human input, window appears br
     export PB_ASSETS="$ASSETS"
     export PB_DATA_DIR="$RUN_DATA"
     export PB_HOLD="$PB_NATIVE_HOLD"
+    # A few presented frames go to disk so the gate can prove the port renders
+    # actual content instead of presenting black frames (PB_DUMP_FRAME writes
+    # "<w> <h> <n>\n" then w*h*4 RGBA bytes per dumped frame).
+    export PB_DUMP_FRAME="$DUMP_DIR/f"
+    export PB_DUMP_EVERY="240"
     exec "$PB_NATIVE_BIN" "$SO" engine
 ) >"$LOG" 2>&1 &
 RUN_PID=$!
@@ -134,9 +140,55 @@ row "$(verdict "$TIMED_OUT == 0")" \
 row "$(verdict "$RC == 0")" \
     "exit status" "$RC" "must be 0"
 
+# ---- rendered content: present-only-black is a real failure mode -------------
+# Mean luma and colour variety of the dumped frames. A scene that presents but
+# draws nothing (dark frames) passes every other assertion, so measure pixels.
+read -r N_FRAMES_DUMPED LUMA_MAX UNIQ_MAX < <(python3 - "$DUMP_DIR" <<'PYEOF'
+import glob, os, sys
+d = sys.argv[1]
+files = sorted(glob.glob(os.path.join(d, "f_*.raw")))
+luma_max = 0.0
+uniq_max = 0
+for p in files:
+    try:
+        with open(p, "rb") as f:
+            h = b""
+            while not h.endswith(b"\n"):
+                c = f.read(1)
+                if not c: break
+                h += c
+            w, hh, _ = (int(x) for x in h.split()[:3])
+            data = f.read(w * hh * 4)
+        px = memoryview(data)
+        step = max(1, (w * hh) // 20000)
+        tot = cnt = 0
+        uniq = set()
+        for i in range(0, w * hh, step):
+            o = i * 4
+            tot += 0.2126 * px[o] + 0.7152 * px[o + 1] + 0.0722 * px[o + 2]
+            cnt += 1
+            if len(uniq) < 4096:
+                uniq.add(bytes(px[o:o + 3]))
+        if cnt:
+            luma_max = max(luma_max, tot / cnt)
+        uniq_max = max(uniq_max, len(uniq))
+    except Exception:
+        continue
+print(len(files), f"{luma_max:.2f}", uniq_max)
+PYEOF
+)
+N_FRAMES_DUMPED="${N_FRAMES_DUMPED:-0}"; LUMA_MAX="${LUMA_MAX:-0}"; UNIQ_MAX="${UNIQ_MAX:-0}"
+row "$(verdict "$N_FRAMES_DUMPED > 0")" \
+    "frames dumped" "$N_FRAMES_DUMPED" "must be > 0 (needed to judge content)"
+row "$(verdict "${LUMA_MAX%.*} >= 3")" \
+    "peak mean luma" "$LUMA_MAX" "must be >= 3 (not a black frame)"
+row "$(verdict "$UNIQ_MAX >= 100")" \
+    "peak distinct colours" "$UNIQ_MAX" "must be >= 100 (real content, not flat fill)"
+
 log ""
 log "  info: 'optimised away' lines (optional, not asserted): $N_PHRASE"
 log "  info: draws=$N_DRAW present-frames=$N_FRAME log lines=$N_LINES"
+log "  info: dumped frames=$N_FRAMES_DUMPED peak luma=$LUMA_MAX peak colours=$UNIQ_MAX"
 log "  info: log kept at $LOG"
 
 if (( FAILS == 0 )); then
