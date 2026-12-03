@@ -267,6 +267,57 @@ Notes that matter for anyone extending this:
   (23.16 ms), not 4/s as a 250 ms fallback would give, and the report's own §5 already
   reported 43-45 enqueues/s - which contradicts its §7. No change made; applying it
   would have been churn on a correct line.
+- **Full-image xref of the music spawner: 0x1916f0 has no reference of any kind.**
+  Linear capstone sweep of both exec segments (seg1 VA 0x0 sz 0x37d480 = 914,720
+  insns, seg5 VA 0x24c0000 sz 0x1000 = 25,164), skipdata resync, 86,222 branch
+  targets and 11,339 adrp+add literals indexed, plus whole-file 4-byte data scans at
+  base/word/&~3/&~7/&~0x3f/page: zero b/bl/b.cond/cbz/cbnz/tbz/tbnz, zero literal
+  refs, zero 8-byte and 4-byte absolute matches. 0x1916f0 is also not fall-through
+  (0x1916ec is an unconditional `b #0x192578`), and its containing routine - last
+  function start 0x18b994, `sub sp,sp,#0x550` - has zero callers and zero data refs.
+  It is entered by pointer/register only.
+- **The gate in that routine is pure guest state and is never even evaluated.**
+  `0x191220 adrp x8,#0x38d000; ldr x8,[x8,#0xf10]; ldr x8,[x8]; ldr w8,[x8,#4];
+  cmn w8,#1; b.eq 0x191610` - take the arm iff that field == -1. Live: 0x38df10 ->
+  0x145d618 -> obj, field +4 = 0 at boot and 0 in-match (obj 0x1463278 boot /
+  0x1463300 match, both .bss, identical 32-byte contents). Required -1, observed 0.
+  No import, JNI call, asset query or clock read appears anywhere in the test or the
+  arms' setup, so nothing shim-supplied gates it.
+- **Forcing the gate does nothing - tested, not argued.** Holding *(obj+4) = -1 for
+  3 s during play: field stayed -1 (nobody else writes it) and `[0x156592c]` stayed 0,
+  `[0x1565934]` stayed 0, voice records spawned: none across all 16 slots of both bank
+  groups at 1 ms, enqueues 406 -> 535 (+129 = 43/s), `pcmNonzeroSamples` frozen at
+  127,912. So forcing the condition produces nothing because the enclosing routine
+  never runs at all. Earliest provable break: that routine is never entered, so
+  `[0x156592c]` never reaches 2 or 3, `[0x1565934]` never reaches 0xc8, and the voice
+  pool stays empty. Caveat: the two aliased instances carry identical contents and the
+  pointer moved between boot and match, so the -1 poke is suggestive about that
+  field's semantics; the phase/voice evidence does not depend on it.
+- **Second, independent route tried: drive the spawner ourselves. Two dead ends.**
+  `f_1916f0` is not exported ("no guest export f_1916f0") - only exports are
+  invokable, so the routine cannot be called directly. But `f_130a54`, the spawn
+  function itself, IS exported (4,921 exports; audio-range names f_130418/24/30/48,
+  f_130768, f_130a00, f_130a54), so it was invoked with the exact arguments the dead
+  routine would pass, `(0x20, 0xac44)`: real PCM resulted - temp `[0,0,-32,-32,...]`,
+  tempNonzero 894/1024, out `[0,0,-24,-24,...]`, no error, `nz` 91,092 -> 98,812
+  (+7,720 over 3 s). The mixer works when a voice exists.
+- **But no id loops, so that path is not music.** Swept ids 0x00-0x5f (each
+  `invoke(f_130a54, id, 0xac44)`, 900 ms window): every id produces output, largest
+  0x57 (81,826), 0x58 (79,730), 0x59 (77,100). Sustained test on those three plus
+  0x20 over 10 s: cumulative output reaches its full value by t=1 s and then stays
+  EXACTLY flat through t=10 s (0x57/0x58/0x59 = 77,100 at every sample; 0x20 = 9,634).
+  Bounded one-shots, no loop. So the engine's voice-mixer ids cannot supply looping
+  music; music must come through the stream path (`[0x14057d8]`, expected 0 while
+  silent, measured 0), which the guest never opens.
+- **Rebuild is now required to go further, and that is a user decision.** The
+  remaining question - which indirect transfer should enter that routine - cannot be
+  answered from the image (no static reference) nor from the pinned build's runtime:
+  the `--trace-pc` page at 0x06030000 reads exactly one unique value (0x0) over 16.7 M
+  samples, `rt.pc` returns 0 samples, and threads expose only {id,status} with no
+  regs/pc. What the translator would need is (a) a per-block PC ring in shared
+  memory, (b) an export reporting each indirect-branch target, or (c) instrumentation
+  for an address range. All three mean rebuilding scene.wasm, which this session's
+  constraints forbid.
 - `audio.rms` is the *last* block's RMS, so it reads 0 whenever the most recent
   buffer happens to be silent. Use `stats.openSLQueue.pcmNonzeroSamples` and
   `pcmBlocks` (cumulative) for any "is audio flowing" question.
