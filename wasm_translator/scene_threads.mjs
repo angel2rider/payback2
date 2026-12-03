@@ -588,9 +588,13 @@ export async function createSceneThreads({
  *  Wasm stack instead of spinning in JS.  The looper keeps the fd/ident/data
  *  recorded by the guest — no synthetic INIT_WINDOW or render event is made.
  */
-export function createSceneThreadShims({ threads } = {}) {
+export function createSceneThreadShims({ threads, stats = null } = {}) {
   if (!threads || typeof threads.getByEngine !== "function")
     throw new TypeError("createSceneThreadShims needs a threads registry");
+  // Optional sink for creation-outcome counters.  Passed in rather than taken
+  // from `this`, so the numbers land in the runtime's telemetry instead of
+  // disappearing into a method receiver that has no such field.
+  const shimStats = stats && typeof stats === "object" ? stats : null;
   const mutexes = new Map();
   const mutexAttrs = new Map();
   const conds = new Map();
@@ -786,18 +790,37 @@ export function createSceneThreadShims({ threads } = {}) {
       if (out) writeInt(caller(engine).engine, out, threads.stackSize ?? 0x400000n);
       return I64(0);
     },
-    pthread_attr_setstacksize: () => I64(0), // native forces 4 MiB regardless
+    pthread_attr_setstacksize: (engine) => {
+      // Native forces 4 MiB regardless, so this is a no-op - but the requested
+      // size is worth recording: a guest asking for more than our slot size and
+      // then silently skipping work (an music-decode worker that never runs) is
+      // indistinguishable from a missing call without it.
+      const req = Number(engine.reg_read_i64(1));
+      const st = shimStats;
+      if (st) {
+        st.pthreadStackReqs = st.pthreadStackReqs || Object.create(null);
+        st.pthreadStackReqs[req] = (st.pthreadStackReqs[req] || 0) + 1;
+      }
+      return I64(0);
+    },
     pthread_create: (engine) => {
       const t = caller(engine);
       const out = Number(engine.reg_read_i64(0));
       const attr = Number(engine.reg_read_i64(1));
       const entry = engine.reg_read_i64(2);
       const arg = engine.reg_read_i64(3);
+      const st = shimStats;
+      if (st) st.pthreadCreate = (st.pthreadCreate || 0) + 1;
       try {
         const child = threads.spawn(entry, arg, { detached: attrs.get(attr)?.detach === 1 });
         writeInt(engine, out, child.id);
+        if (st) st.pthreadCreateOk = (st.pthreadCreateOk || 0) + 1;
         return I64(0);
       } catch (e) {
+        if (st) {
+          st.pthreadCreateFailed = (st.pthreadCreateFailed || 0) + 1;
+          st.pthreadLastCreateError = String(e?.message || e).slice(0, 120);
+        }
         threads.setErrno?.(t, e?.errno ?? 11);
         return I64(-1); // EAGAIN on slot exhaustion
       }

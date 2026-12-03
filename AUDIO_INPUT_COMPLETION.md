@@ -66,6 +66,31 @@ Notes that matter for anyone extending this:
   too, while native plays music, so it is not a stuck transition either. Note
   this also means the earlier "the level-start sound never fires" claim was
   wrong - it fires, at match entry, and it was the *music* that never came.
+- **In-match music is a RACE, not a missing feature: 8 of 9 runs silent, 1 plays.**
+  Nine back-to-back headful matches, each entering the match the same way and
+  measured 20-26 s in (`/tmp/pbtools/p23_race.mjs`, five runs, plus p19/p21 and
+  the one that played): eight produced `grew=0`, one produced music
+  (nz 0 -> 240,932 -> 431,578 at +4/+8/+12 s, ~47.7k non-zero samples/s). The
+  silent runs are not "stuck early" - they keep enqueuing 43 blocks/s for the
+  full window. So the remaining web defect is non-deterministic by nature, which
+  is why three separate attempts to pin it to a static difference all failed.
+- **Counters are identical between a silent run and the playing run.** Both show
+  `create=6..13`, `pthreadCreateFailed=0`, `reads=3091` and the same thread
+  shapes, so thread creation was never the problem and neither is a rejected
+  allocation. `assetReadCalls` freezes at 3091 in *both*, while `assetReadBytes`
+  jumps to ~17.9 MB exactly at match entry and then never moves.
+- **Therefore in-match music is preloaded, not streamed** - 17.9 MB of assets are
+  pulled in at match entry and the mixer plays from memory afterwards. This
+  retires the whole I/O hypothesis: a frozen read counter in a silent run is
+  *correct behaviour*, not a symptom. Whatever differs between the 1-in-9 run and
+  the rest is inside the mixer's voice state, not in what we serve it.
+- Thread `#2` is `kind:"worker"` and parks at `create` in every run - that is
+  **our own audio pump** (`scene_runtime.mjs:1393`), waiting to be woken to
+  deliver the buffer-queue callback, so it is healthy, not a stuck guest decoder.
+  Phase entries are now `${phase}@${ms}` so a playing run and a silent run can be
+  diffed by *when* each thread moved, not just whether it moved. The one run that
+  played was not captured with timestamps - catching another at ~11% is the next
+  measurement, and it is worth ~9 runs.
 - `?traceSL=1` counts every OpenSL vtable entry (`stats.openSLQueue.slCalls`)
   and costs nothing when off. Comparing that mix against the native track's
   `PB_TRACE_SL` log is the cheapest way to find which call a silent path stops

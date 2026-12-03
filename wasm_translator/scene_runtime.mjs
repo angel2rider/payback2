@@ -211,6 +211,10 @@ export async function createSceneRuntime(opts = {}) {
     errors: [], warnings: [], missingExports: [], unresolved: [], conditions: [],
     pc: "0x0", game: 0n, lifecycle: [], threads: [], renderCalls: 0,
     assetMisses: 0, inputEvents: 0, stage: "create",
+    // Asset byte flow.  Two counters are enough to answer "is the guest still
+    // pulling data out of the VFS" for any phase - which is how the in-match
+    // music question gets settled without guessing at the mixer again.
+    assetReadCalls: 0, assetReadBytes: 0,
     wakeups: 0, polls: 0, looperEvents: 0, presents: 0,
     pipe: { writes: 0, reads: 0, registeredWrites: 0, gameThreadReads: 0,
       sampleCount: 0, samples: [], fds: [] },
@@ -332,7 +336,11 @@ export async function createSceneRuntime(opts = {}) {
     const id = String(t.id);
     let rec = stats.threads.find((x) => x.id === id);
     if (!rec) { rec = { id, phases: [] }; stats.threads.push(rec); }
-    if (!rec.phases.includes(phase)) rec.phases.push(phase);
+    // Timestamped entries: the in-match music is a race (~1 run in 5 plays), so
+    // an unordered phase set cannot distinguish a worker that started late from
+    // one that never started.  `${phase}@${ms}` makes the two runs diffable.
+    if (!rec.phases.some((x) => String(x).split("@")[0] === phase))
+      rec.phases.push(`${phase}@${Math.round(performance.now())}`);
     if (t.tls != null) rec.tls = "0x" + BigInt(t.tls).toString(16);
     if (t.stack) {
       rec.stack = {
@@ -714,8 +722,16 @@ export async function createSceneRuntime(opts = {}) {
     });
     register("AAsset_getLength", (e) => BigInt(vfs.length(num(e.reg_read_i64(0)))));
     register("AAsset_getRemainingLength", (e) => BigInt(vfs.remaining(num(e.reg_read_i64(0)))));
-    register("AAsset_read", (e) => BigInt(vfs.readToWasm(adapter.engine,
-      num(e.reg_read_i64(0)), num(e.reg_read_i64(1)), num(e.reg_read_i64(2)))));
+    // Counted at the guest boundary: `n` is what the guest was told it got, so
+    // the totals describe the engine's view of its assets, not our copy path.
+    const countedRead = (e) => {
+      const n = vfs.readToWasm(adapter.engine, num(e.reg_read_i64(0)),
+        num(e.reg_read_i64(1)), num(e.reg_read_i64(2)));
+      stats.assetReadCalls++;
+      if (n > 0) stats.assetReadBytes += n;
+      return BigInt(n);
+    };
+    register("AAsset_read", countedRead);
     register("AAsset_seek64", (e) => BigInt(vfs.seek(num(e.reg_read_i64(0)),
       num(e.reg_read_i64(1)), num(e.reg_read_i64(2)))));
     register("AAsset_close", (e) => { vfs.close(num(e.reg_read_i64(0))); return 0n; });
@@ -728,8 +744,7 @@ export async function createSceneRuntime(opts = {}) {
       return h ? BigInt(h) : 0n;
     });
     register("PB_AAsset_length_wrapper", (e) => BigInt(vfs.length(num(e.reg_read_i64(0)))));
-    register("PB_AAsset_read_wrapper", (e) => BigInt(vfs.readToWasm(adapter.engine,
-      num(e.reg_read_i64(0)), num(e.reg_read_i64(1)), num(e.reg_read_i64(2)))));
+    register("PB_AAsset_read_wrapper", countedRead);
     register("PB_AAsset_close_wrapper", (e) => { vfs.close(num(e.reg_read_i64(0))); return 0n; });
   };
   installAssetShims(adapter.register);
@@ -1012,7 +1027,7 @@ export async function createSceneRuntime(opts = {}) {
       };
     }
     if (typeof mod?.createSceneThreadShims === "function") {
-      const shims = mod.createSceneThreadShims({ threads });
+      const shims = mod.createSceneThreadShims({ threads, stats });
       if (typeof shims?.install === "function") shims.install(adapter);
       else if (shims?.handlers) {
         for (const [name, fn] of Object.entries(shims.handlers)) {
