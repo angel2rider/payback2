@@ -45,6 +45,16 @@ Notes that matter for anyone extending this:
   were enqueued and produced **zero** new non-zero samples, on every sample of a
   30 s window. So the menu/music path mixes audio and the in-match path does
   not; whatever gates the engine's in-match voices has not been found yet.
+- **One lead is already dead, recorded so nobody re-chases it.** A byte at
+  `[0x19e8d10]` selects between the engine's two mixers (0 -> multi-voice
+  `0x1311b4`, else -> single-voice `0x130a54`), and it looked like the answer
+  because web pins it at 1 for the whole match. It is not: native pins it at 1
+  in-match too (`t=4..31`, `0x1`, with `[0x3a7758]` frozen at `0x96e` - the same
+  frozen shape as web) **while native is audibly playing music**, and with
+  native audio disabled the byte behaves identically. So `1` is the normal
+  in-match state, not a stuck transition, and the divergence is inside what the
+  in-match mixer produces from its voices rather than which mixer runs. Two
+  readings of that address that appeared to clear at `t=11` did not reproduce.
 - `audio.rms` is the *last* block's RMS, so it reads 0 whenever the most recent
   buffer happens to be silent. Use `stats.openSLQueue.pcmNonzeroSamples` and
   `pcmBlocks` (cumulative) for any "is audio flowing" question.
