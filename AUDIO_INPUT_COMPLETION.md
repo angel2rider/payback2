@@ -357,3 +357,36 @@ change recorded here, and no gate was weakened to work around it.
 3. Match-load stall: entering a match can block the cooperative guest step for
    seconds, which pauses presents. It recovers, and the mobile harness now
    measures around it, but a real fix would need the long host call to yield.
+
+## Independent verification of objective items 2-5
+
+Measured in a separate session with puppeteer-core + offscreen Chrome 158 through
+`/tmp/pbtools/launch.mjs` (never a visible window). No port files edited during
+verification; `scene.wasm` sha256 `6543e22b...189f` / 22,185,933 B re-checked by
+both `shasum` and an in-page `fetch`+`SubtleCrypto` digest.
+
+| item | verdict | key measurements |
+|---|---|---|
+| 2 gamepad | PASS (synthetic pad; **no physical controller**) | polled by rAF over `navigator.getGamepads()` (~73 calls/600 ms); stick-up payload identical to KeyW (`down@194,862`/`move@194,655`/`up@194,655`), stick-right identical to KeyD; deadzone 0.14 inert vs 0.16 fires; RT fires, B(1) deliberately unbound; START re-captures a closed gate; disconnect releases cleanly. `test_desktop_controls.mjs` 46/46 |
+| 3 mobile/touch | PASS (emulated only; **no real device**) | android-midrange 412x915 DPR 2.625 / 4 cores / 4x throttle: boot 2.1 s TTF, 653 presents in 15 s = 43.5 fps, touchRoute 7/7 taps consumed as `pointerType: touch`, `hudAnchors=true`, mem 384/94.9/188.1 MiB, 0 errors, 0 context losses. android-lowend 360x640 DPR 3 / 6 cores / 6x: boot 3.1 s, 569 presents = 37.9 fps, same gates. `mobile_acceptance.mjs` exit 0 PASS |
+| 4 GL noise / dark frames | PASS | one direct `getError` drain at match end (nothing in the bridge drains errors, so this is authoritative): `[0,0,0,0]` desktop and 0 on both mobile profiles; 0 console lines matching INVALID_VALUE/GL_INVALID/ATTRIB-ERR/OUT_OF_MEMORY; 0 context losses. The `index=4294967295 dropped` lines are the bridge's own no-op guards for `-1` attribute locations (native `[gl] ATTRIB-ERR` equivalent, `port/src/egl_shim.c:355`) - counted as `stats.invalidAttribIndices`, dropped calls, not GL errors. Not dark: 22/22 canvas clips across live matches, mean luma 23.2-69.6, plate hits 17, core 187.6, ring 47.6 |
+| 5 perf / memory | PASS | desktop 1280x720 dpr1, clean 12 s window: median 55.6 fps, p10 54.6, p90 56.9, min 53.8, 0 frozen seconds. wasm linear memory constant at 384 MiB over the window, jsHeap 222.8 MB of 4,395.9 MB; 841/841 assets (107.1 MiB), 0 failures; draws ~20-40/present; 0 readbacks; 0 context losses |
+
+Honest gaps carried forward, not glossed: no physical gamepad and no rumble; no real
+Android/iOS hardware (WebKit unproven); entering a match stalls presents for 30-70 s
+under 4x/6x throttle; and in 5 of ~20 long single-session runs Chrome exited or
+detached the frame 18-70 s after menu entry with zero preceding runtime error and
+zero `webglcontextlost` - environmental, which is why the harness uses two <=28.5 s
+sessions per profile.
+
+Gate status, independently reproduced: `npm test` 195/195 exit 0;
+`validate_scene_boot.mjs` exit 0, every line PASS (841/841 assets, 7 segments, 6,815
+relocations unresolved 0, 9/9 ctors, `JNI_OnLoad 0x10006`, Game `0x3010ce0`, 5/5
+lifecycle, pthread running + pipe 5 polls/5 reads);
+`mobile_acceptance.mjs` exit 0 PASS; `acceptance.mjs` exit 1 `REJECTED`
+"initial menu timed out with a stale menu (no-references)" - environmental, and I
+confirmed both halves myself rather than taking them on report:
+`sceneSha256Expected = process.env.PB_SCENE_SHA256 || null` (`acceptance.mjs:217`)
+is **null** because the variable is unset in this environment, so its "strict Node
+cross-check: FAIL nodeArtifactSha" is not about the artifact; and no `REFERENCE*`
+directory exists under `web/translated/`, so it has no approved references at all.
