@@ -143,6 +143,47 @@ const LIFECYCLE = Object.freeze([
   ["onSurfaceChangedNative", "f_31d264", [0n, 0n, 0n, 0n, 0n]],
 ]);
 
+/** Pacing predicate for the audio pump.  Pure so the unit test can drive it
+ *  with a fake clock instead of a live engine:
+ *   - sink running: feed by playback depth, not by wall clock (the AudioContext
+ *     clock is the only honest "how much is left" signal);
+ *   - sink not running (no gesture yet / no AudioContext): one block per
+ *     buffer duration of wall clock. */
+export function audioPumpDue({
+  now = 0, nextDue = 0, durationMs = 23.22, sinkRunning = false,
+  bufferedFrames = 0, targetFrames = 0,
+} = {}) {
+  if (sinkRunning) return bufferedFrames < targetFrames;
+  return Number(now) + 0.5 >= Number(nextDue || 0);
+}
+
+/** Next wall-clock deadline for the pump.  Steady state keeps the phase (one
+ *  buffer per duration, no drift), while a stall longer than one buffer
+ *  restarts from `now` so a backgrounded tab never bursts on return. */
+export function nextAudioDue({ now = 0, nextDue = 0, durationMs = 23.22 } = {}) {
+  const dur = Number(durationMs) > 0 ? Number(durationMs) : 23.22;
+  const t = Number(now) || 0;
+  const prev = Number(nextDue) || 0;
+  if (!prev || t - prev > dur) return t + dur;
+  return prev + dur;
+}
+
+/** Fault policy for one failed guest callback.  A real guest fault (trap /
+ *  unreachable / bad memory access) disables the pump immediately; anything
+ *  else has to fail three times in a row. */
+export function audioFaultPolicy(error, consecutiveErrors = 1) {
+  const message = error && error.message ? error.message : String(error ?? "");
+  const fault = (typeof WebAssembly !== "undefined" && error instanceof WebAssembly.RuntimeError) ||
+    (error && error.trap_pc != null) ||
+    /unreachable|out of bounds|trap|memory access|not exported/i.test(message);
+  if (fault) return { fault: true, disable: true, reason: `guest fault: ${message}` };
+  if (consecutiveErrors >= 3) {
+    return { fault: false, disable: true,
+      reason: `${consecutiveErrors} consecutive callback errors: ${message}` };
+  }
+  return { fault: false, disable: false, reason: null };
+}
+
 /**
  * @param {object} opts
  * @param {ArrayBuffer|Uint8Array} opts.wasmBytes translated engine module
@@ -1181,7 +1222,15 @@ export async function createSceneRuntime(opts = {}) {
     return isThenable(result) ? result.then(finish, (err) => { throw err; }) : finish(result);
   });
 
-  // ---- OpenSL ES silent object model (native port parity) -----------------
+  // ---- OpenSL ES object model + PCM capture (native port parity) ----------
+  // The sink module is imported here (not at file scope) so the Node validator
+  // and the legacy ABI never pay for it; importing it creates no AudioContext.
+  let audioModule = null;
+  const audioEnabled = opts.audio !== false;
+  if (audioEnabled) {
+    try { audioModule = await import("./scene_audio.mjs"); }
+    catch (e) { stats.warnings.push(`scene_audio.mjs unavailable: ${e.message}`); }
+  }
   if (opts.opensl !== false) {
     try {
       const mod = await import("./scene_opensl.mjs");
@@ -1210,14 +1259,226 @@ export async function createSceneRuntime(opts = {}) {
         bindTarget,
         interfaceIds,
         onEvent: (entry) => stats.openSLEvents.push(entry),
+        // Every Enqueue's bytes are copied out of guest memory and land in the
+        // sink's ring buffer before the guest can reuse the static block.
+        // With ?audio=0 there is no consumer, so the model keeps its historical
+        // silent behaviour: no PCM copy, no callback, no AudioContext.
+        onPcm: audioEnabled ? (bytes, format) => { deliverPcm(bytes, format); } : null,
       });
       stats.openSL = "installed";
+      stats.openSLQueue = opensl.stats;
       stats.openSLTargets = Object.keys(elfBindings.pltAliases)
         .filter((a) => elfBindings.pltAliases[a] === "slCreateEngine");
     } catch (e) {
       stats.openSL = `unavailable: ${e.message}`;
     }
   }
+
+  // ---- audio pump: fire the guest buffer-queue callback so the mixer refills
+  // Measured engine shape (img+0xeb500): the registered completion callback
+  // ignores its arguments, mixes one block into a static buffer and tail-calls
+  // Enqueue(cell, buffer, 4096).  Nothing else ever refills the queue, so the
+  // engine stays stuck on its one boot block until this pump runs.
+  const audio = {
+    enabled: audioEnabled,
+    sink: null,
+    sinkError: null,
+    worker: null,
+    pumping: false,
+    pumps: 0,
+    errors: 0,
+    consecutiveErrors: 0,
+    faults: 0,
+    disabled: false,
+    disabledReason: null,
+    nextDue: 0,
+    lastPumpAt: 0,
+    lastResult: null,
+    // Lead kept in the sink.  The pump refills when the depth drops below
+    // (targetBuffers - 1) buffers, so the steady-state depth stays 2..3
+    // buffers (~46-70 ms): enough cushion for a 20 ms rAF jitter, not enough
+    // lead to be heard as input lag.
+    targetBuffers: 3,
+    callbackName: null,
+    thread: null,
+    cpuBudgetMs: 400,
+  };
+  const audioTelemetry = {
+    state: audioEnabled ? "idle" : "off",
+    enqueues: 0, callbacksFired: 0, bytesFed: 0, rms: 0, errors: 0,
+    disabledReason: null, format: null, formatSource: null,
+    bufferDurationMs: 0, pumps: 0, sink: null, thread: null,
+  };
+  const nowMs = () => (typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now() : Date.now());
+
+  /** Lazy sink construction.  First PCM block decides the real format, and in
+   *  Node (no AudioContext) this is an inert ring buffer plus telemetry. */
+  function ensureAudioSink(format) {
+    if (!audioEnabled || audio.sink || !audioModule) return audio.sink;
+    try {
+      audio.sink = audioModule.createAudioSink({
+        enabled: true,
+        sampleRate: format?.samplesPerSec || 44100,
+        channels: format?.numChannels || 2,
+        bitsPerSample: format?.bitsPerSample || 16,
+      });
+    } catch (e) {
+      audio.sinkError = e.message || String(e);
+      stats.warnings.push(`audio sink unavailable: ${audio.sinkError}`);
+      audioModule = null;
+    }
+    return audio.sink;
+  }
+  function deliverPcm(bytes, format) {
+    const sink = ensureAudioSink(format);
+    if (!sink) return;
+    try { sink.push(bytes, format?.bitsPerSample || 16); }
+    catch (e) { audioTelemetry.sinkError = e.message || String(e); }
+  }
+  function refreshAudioTelemetry() {
+    const q = opensl?.queueState?.() || null;
+    const sinkT = audio.sink?.telemetry?.() || null;
+    audioTelemetry.state = !audioEnabled ? "off"
+      : audio.disabled ? "disabled"
+        : (audio.callbackFired || 0) > 0 && sinkT?.state === "running" ? "running"
+          : (audio.pumps > 0 ? "pumping" : "idle");
+    audioTelemetry.enqueues = opensl?.stats.enqueues || 0;
+    audioTelemetry.callbacksFired = opensl?.stats.callbacksFired || 0;
+    audioTelemetry.bytesFed = opensl?.stats.pcmBytes || 0;
+    audioTelemetry.rms = opensl?.stats.pcmLastRms || 0;
+    audioTelemetry.nonzeroRatio = opensl?.stats.pcmLastNonzeroRatio || 0;
+    audioTelemetry.errors = audio.errors;
+    audioTelemetry.disabledReason = audio.disabledReason;
+    audioTelemetry.pumps = audio.pumps;
+    audioTelemetry.format = q?.format || null;
+    audioTelemetry.formatSource = q?.formatSource
+      || (audioTelemetry.format ? "parsed" : null);
+    audioTelemetry.bufferDurationMs = q?.bufferDurationMs || 0;
+    audioTelemetry.sink = sinkT;
+    audioTelemetry.thread = audio.thread;
+    audioTelemetry.worker = audio.worker ? String(audio.worker.id ?? "?") : null;
+    return audioTelemetry;
+  }
+
+  /** The callback must run on an instance that is not mid-flight.  The game
+   *  thread holds its instance for the whole process lifetime (its single
+   *  top-level invocation never completes), so `threads.invoke(gameThread,...)`
+   *  would queue forever and `invokeNested` there would clobber the suspended
+   *  stack frame's globals.  A dedicated idle worker instance shares the same
+   *  linear memory (so the mixer sees the real engine state) with its own
+   *  stack/TLS — the same mechanism pthread_create uses for native threads. */
+  function ensurePumpThread() {
+    if (audio.worker) return audio.worker;
+    const worker = threads.createWorker();
+    audio.worker = worker;
+    audio.thread = { id: String(worker.id), kind: "worker", reason: "game thread is mid-invocation" };
+    noteThread(worker, "worker", { entry: "audio-pump", purpose: "SLAndroidSimpleBufferQueueItf callback" });
+    return worker;
+  }
+  function disableAudio(reason) {
+    if (audio.disabled) return;
+    audio.disabled = true;
+    audio.disabledReason = reason;
+    stats.warnings.push(`audio pump disabled: ${reason}`);
+    event({ type: "AudioPumpDisabled", reason });
+  }
+  function event(entry) { stats.openSLEvents.push(entry); }
+
+  async function invokeGuestCallback(queueState) {
+    const cb = Number(queueState.callback);
+    const name = "f_" + cb.toString(16);
+    if (typeof ex[name] !== "function") {
+      throw new Error(`guest callback 0x${cb.toString(16)} (${name}) is not exported`);
+    }
+    audio.callbackName = name;
+    const worker = ensurePumpThread();
+    const call = threads.invoke(worker, cb, queueState.cell, queueState.context);
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("callback timed out")), audio.cpuBudgetMs);
+      if (typeof timer.unref === "function") timer.unref();
+    });
+    try { return await Promise.race([call, timeout]); }
+    finally { clearTimeout(timer); }
+  }
+
+  /** Drive one buffer-queue completion callback, paced by the real buffer
+   *  duration.  Called from the page's animation frame loop; hard-guarded so a
+   *  guest fault can never stop presentation or input. */
+  function pumpAudio() {
+    const status = (pumped, reason) => {
+      refreshAudioTelemetry();
+      return { pumped, reason, audio: audioTelemetry };
+    };
+    if (!audioEnabled) return status(false, "disabled by ?audio=0");
+    if (audio.disabled) return status(false, audio.disabledReason || "disabled");
+    if (threadMode !== "scene_threads" || !threads) {
+      disableAudio("scene_threads runtime required (threadMode=" + threadMode + ")");
+      return status(false, audio.disabledReason);
+    }
+    if (!opensl) return status(false, "OpenSL not installed");
+    const queueState = opensl.queueState();
+    if (!queueState.callbackRegistered || !queueState.callback) {
+      return status(false, "no buffer-queue callback registered");
+    }
+    if (audio.pumping) return status(false, "callback in flight");
+
+    const now = nowMs();
+    const durMs = Number(queueState.bufferDurationMs) || 23.22;
+    const sink = audio.sink;
+    const sinkRunning = !!(sink && sink.running);
+    // Before the first gesture there is nothing to hear and everything pushed
+    // is discarded at resume(): keep the engine's audio clock ticking at a
+    // token rate instead of burning 43 mixer runs per second for silence.
+    const paceMs = sinkRunning || !sink ? durMs : Math.max(durMs, 250);
+    const targetFrames = Math.max(1, audio.targetBuffers) * (durMs / 1000) *
+      (queueState.format?.samplesPerSec || 44100);
+    // Refill only when the sink would starve within one block.  A deeper
+    // trigger ("below two blocks") makes the rAF cadence push one block *per
+    // frame* (~55/s instead of 43/s) and slowly overruns playback.
+    const blockFrames = Number(queueState.framesPerBuffer) || 1024;
+    const due = audioPumpDue({
+      now, nextDue: audio.nextDue, durationMs: paceMs, sinkRunning,
+      bufferedFrames: sinkRunning ? sink.bufferedFrames() : 0,
+      targetFrames: Math.max(1, targetFrames - blockFrames),
+    });
+    if (!due) return status(false, sinkRunning ? "sink buffered" : "not due");
+    audio.nextDue = nextAudioDue({ now, nextDue: audio.nextDue, durationMs: paceMs });
+    audio.pumping = true;
+    audio.pumps++;
+    audio.lastPumpAt = now;
+    invokeGuestCallback(queueState).then((value) => {
+      audio.consecutiveErrors = 0;
+      audio.callbackFired = (audio.callbackFired || 0) + 1;
+      audio.lastResult = "0x" + u64(value).toString(16);
+      opensl.noteCallbackFired();
+    }, (e) => {
+      audio.errors++;
+      audio.consecutiveErrors++;
+      const verdict = audioFaultPolicy(e, audio.consecutiveErrors);
+      if (verdict.fault) audio.faults++;
+      if (verdict.disable) {
+        disableAudio(`${audio.callbackName}: ${verdict.reason}`);
+      }
+    }).finally(() => {
+      audio.pumping = false;
+      refreshAudioTelemetry();
+    });
+    return status(true, null);
+  }
+
+  /** Create/resume the AudioContext.  The page calls this from the first
+   *  pointerdown/keydown; without a gesture the ring still records PCM. */
+  function resumeAudio() {
+    if (!audioEnabled) return Promise.resolve(false);
+    const sink = audio.sink || ensureAudioSink(opensl?.queueState?.()?.format);
+    if (!sink) return Promise.resolve(false);
+    return Promise.resolve(sink.resume()).catch(() => false).finally(() => {
+      refreshAudioTelemetry();
+    });
+  }
+  refreshAudioTelemetry();
 
   /** One async call path for both ABIs.  Names and numeric guest addresses are
    *  both accepted; the legacy path resolves an address to its export name. */
@@ -1500,6 +1761,9 @@ export async function createSceneRuntime(opts = {}) {
 
   function dispose() {
     try { vfs.closeAll?.(); } catch (e) { stats.warnings.push(`VFS closeAll: ${e.message}`); }
+    try { audio.sink?.close?.(); } catch { /* best effort teardown */ }
+    try { if (audio.worker) threads?.releaseWorker?.(audio.worker); } catch { /* already gone */ }
+    audio.worker = null;
     threads?.dispose?.();
     for (const h of refs.refs.keys()) refs.delete(h);
     stats.disposed = true;
@@ -1508,6 +1772,11 @@ export async function createSceneRuntime(opts = {}) {
   return {
     instance, engineInstance, exports: ex, memory, adapter, jni, platform,
     vfs, bridges, stats, layout: L, boot, step, dispatchPointer, dispatchKey, dispose,
+    threads, opensl,
+    // Audio: the pump fires the guest buffer-queue callback (guarded), the
+    // telemetry object is the live, JSON-safe view a probe reads.
+    pumpAudio, resumeAudio, refreshAudio: () => refreshAudioTelemetry(),
+    audio: audioTelemetry,
     /** Earliest recorded divergence, not merely the first array entry: a
      *  late generic ctor error must never hide an earlier unresolved guest
      *  call or condition wait. */

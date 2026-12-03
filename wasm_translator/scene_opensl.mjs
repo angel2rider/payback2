@@ -53,9 +53,24 @@
  * unknown IID returns SL_RESULT_FEATURE_UNSUPPORTED with a NULL out-param —
  * there is deliberately no fake success path.
  *
- * Audio is SILENT: Enqueue counts buffers and RegisterCallback remembers the
- * callback, but no callback ever fires.  This is intentional — the game logic
- * runs without a CoreAudio/WebAudio sink.  `stats.callbacksFired` stays 0.
+ * Audio capture (this module never talks to an audio device)
+ * ----------------------------------------------------------
+ * `eng_CreateAudioPlayer` parses the engine's own SLDataSource: an
+ * SLDataLocator_AndroidSimpleBufferQueue (type 0x800007bd, numBuffers) plus an
+ * SLDataFormat_PCM (formatType, numChannels, samplesPerSec in milliHz,
+ * bitsPerSample, containerSize, channelMask, endianness).  Measured values at
+ * img+0xeb604 are 2 channels / 44 100 000 milliHz / 16 bits / 16-bit container
+ * / mask 3 / little endian, numBuffers 2.  If those pointers are unusable the
+ * shim falls back to 44100 Hz, 16-bit, stereo and says so in
+ * `queue.format.sourceOfTruth`.
+ *
+ * `bq_Enqueue` copies `size` bytes out of the guest buffer through the
+ * injected engine accessor (`engine.mem_read`), measures them (byte count,
+ * nonzero-sample ratio, RMS) and forwards them to `onPcm`, which the scene
+ * runtime wires to wasm_translator/scene_audio.mjs (ring buffer + WebAudio).
+ * The object model itself stays silent: it never invokes the registered
+ * completion callback.  The runtime's `pumpAudio()` does that under its own
+ * fault guard, and reports it through `noteCallbackFired()`.
  *
  * Browser-safe: no node: imports, no filesystem access, no Web Audio usage.
  */
@@ -75,6 +90,27 @@ export const SL_OBJECT_STATE = Object.freeze({ UNREALIZED: 1, REALIZED: 2 });
 export const SL_PLAYSTATE = Object.freeze({ STOPPED: 1, PAUSED: 2, PLAYING: 3 });
 
 export const SL_TIME_UNKNOWN = 0xffffffff;
+
+/** SLDataLocator / SLDataFormat tags used by the engine's own data source
+ *  (read straight out of img+0xeb604, see the header comment). */
+export const SL_LOCATOR = Object.freeze({
+  OUTPUTMIX: 0x00000004,
+  ANDROIDSIMPLEBUFFERQUEUE: 0x800007bd,
+});
+export const SL_DATAFORMAT = Object.freeze({
+  PCM: 0x00000001,
+  PCM_EX: 0x00000002,        // same field offsets for channels/rate/bits
+});
+export const SL_BYTEORDER = Object.freeze({ BIGENDIAN: 1, LITTLEENDIAN: 2 });
+
+/** Format used when the guest data source cannot be parsed.  It is the real
+ *  measured format of this engine, not a guess about the game: 4096 bytes =
+ *  1024 frames ≈ 23.2 ms of 44.1 kHz 16-bit stereo. */
+export const SL_FALLBACK_FORMAT = Object.freeze({
+  numChannels: 2, samplesPerSec: 44100, bitsPerSample: 16,
+  containerSize: 16, channelMask: 3, endianness: SL_BYTEORDER.LITTLEENDIAN,
+  numBuffers: 2, formatType: SL_DATAFORMAT.PCM_EX,
+});
 
 /** Internal object kinds (never guest-visible, mirrors the C enum). */
 export const SL_KIND = Object.freeze({ ENGINE: 1, MIX: 2, PLAYER: 3 });
@@ -163,7 +199,7 @@ function iidKey(name) {
  */
 export function installSceneOpenSL({
   engine, alloc, free, register, bindTarget, interfaceIds,
-  gotSlots, onEvent,
+  gotSlots, onEvent, onPcm, readGuest, maxBlockBytes = 1 << 20,
 } = {}) {
   if (!engine || typeof engine.mem_write !== "function" ||
       typeof engine.mem_read !== "function" ||
@@ -181,6 +217,29 @@ export function installSceneOpenSL({
   const slots = { ...SL_IID_GOT, ...(gotSlots || {}) };
   const event = (type, detail) => {
     if (typeof onEvent === "function") onEvent({ type, ...detail });
+  };
+  // Engine accessor for guest bytes.  `engine.mem_read` is the injected
+  // Unicorn-like accessor the runtime already hands to every shim; a caller
+  // may override it (tests use an ArrayBuffer-backed fake with the same shape).
+  const memRead = typeof readGuest === "function"
+    ? readGuest
+    : (addr, n) => engine.mem_read(Number(addr), Number(n));
+  const sinkPcm = typeof onPcm === "function" ? onPcm : null;
+  const MAX_BLOCK = Number.isFinite(maxBlockBytes) && maxBlockBytes > 0
+    ? Math.floor(maxBlockBytes) : (1 << 20);
+  const readU32 = (addr) => {
+    try {
+      const b = memRead(Number(addr), 4);
+      if (!b || b.length < 4) return null;
+      return new DataView(b.buffer, b.byteOffset, 4).getUint32(0, true);
+    } catch { return null; }
+  };
+  const readPtr = (addr) => {
+    try {
+      const b = memRead(Number(addr), 8);
+      if (!b || b.length < 8) return null;
+      return Number(new DataView(b.buffer, b.byteOffset, 8).getBigUint64(0, true));
+    } catch { return null; }
   };
 
   // ---- interface IDs: exact pointer identities only ------------------------
@@ -261,9 +320,81 @@ export function installSceneOpenSL({
     createEngine: 0, createMix: 0, createPlayer: 0,
     interfacesGranted: 0, interfacesRejected: 0, unsupported: 0,
     realize: 0, destroy: 0, enqueues: 0, clears: 0,
-    callbacksRegistered: 0, callbacksFired: 0, // never incremented: silent model
+    callbacksRegistered: 0, callbacksFired: 0, // fired only by runtime.pumpAudio()
     playStateWrites: 0,
+    // PCM capture (bytes copied out of the guest buffer by bq_Enqueue).
+    pcmBlocks: 0, pcmBytes: 0, pcmSamples: 0, pcmNonzeroSamples: 0,
+    pcmLastRms: 0, pcmLastNonzeroRatio: 0, pcmLastFrames: 0,
+    pcmReadFailures: 0,
   };
+
+  // ---- audio format recovered from the engine's own SLDataSource -----------
+  // The guest producer state the runtime's pump needs; filled in by
+  // CreateAudioPlayer (format) and Enqueue/RegisterCallback (queue identity).
+  const queue = {
+    /** Registered completion callback (guest address) and its context. */
+    callback: 0n, context: 0n, callbackRegistered: false,
+    /** Buffer-queue interface cell the callback tail-calls Enqueue on. */
+    cell: 0n, player: 0n,
+    /** Last buffer handed to Enqueue (the engine reuses one static block). */
+    bufferPtr: 0, bufferSize: 0,
+    format: { ...SL_FALLBACK_FORMAT },
+    formatSource: "fallback: CreateAudioPlayer data source not parsed",
+    bytesPerFrame: 4,
+    framesPerBuffer: 1024,
+    bufferDurationMs: 23.22,
+  };
+  const formatIsUsable = (f) => !!f &&
+    Number.isInteger(f.numChannels) && f.numChannels >= 1 && f.numChannels <= 8 &&
+    Number.isInteger(f.samplesPerSecMilliHz) &&
+    f.samplesPerSecMilliHz >= 8000000 && f.samplesPerSecMilliHz <= 192000000 &&
+    [8, 16, 32].includes(f.bitsPerSample);
+  /** Parse {pLocator,pFormat} (SLDataSource) into queue.format.  Returns a
+   *  short status string; never throws and never invents a format.  The guest
+   *  carries SL millisecond-hertz; `samplesPerSec` is normalised to Hz because
+   *  every consumer (AudioContext, buffer duration) works in Hz, and the raw
+   *  value stays available as `samplesPerSecMilliHz`. */
+  function parseAudioSource(pSrc) {
+    const src = Number(pSrc) || 0;
+    if (!src) return "fallback: NULL SLDataSource";
+    const pLocator = readPtr(src);
+    const pFormat = readPtr(src + 8);
+    if (!pLocator || !pFormat) return "fallback: unreadable SLDataSource";
+    const locatorType = readU32(pLocator);
+    const numBuffers = readU32(pLocator + 4);
+    const formatType = readU32(pFormat);
+    const numChannels = readU32(pFormat + 4);
+    const samplesPerSecMilliHz = readU32(pFormat + 8);
+    const bitsPerSample = readU32(pFormat + 12);
+    const containerSize = readU32(pFormat + 16);
+    const channelMask = readU32(pFormat + 20);
+    const endianness = readU32(pFormat + 24);
+    const parsed = {
+      numChannels, samplesPerSecMilliHz, bitsPerSample, containerSize,
+      containerChannelMask: channelMask, endianness, numBuffers, formatType,
+      locatorType,
+    };
+    if (!formatIsUsable(parsed)) {
+      return `fallback: implausible SLDataFormat_PCM ${JSON.stringify(parsed)}`;
+    }
+    queue.format = {
+      ...parsed,
+      samplesPerSec: Math.round(samplesPerSecMilliHz / 1000),
+    };
+    queue.bytesPerFrame = Math.max(1, numChannels * Math.max(8, bitsPerSample) / 8);
+    queue.framesPerBuffer = 0; // known from the first Enqueue size
+    queue.bufferDurationMs = 0;
+    queue.locatorType = locatorType ?? null;
+    queue.numBuffers = numBuffers ?? null;
+    queue.formatType = formatType ?? null;
+    return "parsed";
+  }
+  function noteBufferSize(size) {
+    const sizeN = Number(size) || 0;
+    if (sizeN <= 0) return;
+    queue.framesPerBuffer = Math.max(1, Math.floor(sizeN / queue.bytesPerFrame));
+    queue.bufferDurationMs = queue.framesPerBuffer / (queue.format.samplesPerSec / 1000);
+  }
 
   function objectOf(self) { return objects.get(U64(self)) || null; }
   function cellOf(self) { return cells.get(U64(self)) || null; }
@@ -393,8 +524,19 @@ export function installSceneOpenSL({
     put64(p.addr + 0x10, p.playCell);
     put64(p.addr + 0x18, p.bqCell);
     put64(pPlayer, p.addr);
+    // a[2] = const SLDataSource* (a[3] is the SLDataSink; its OutputMix
+    // locator carries no PCM format).  The engine passes both from
+    // img+0xeb604 as described in the header comment.
+    const source = parseAudioSource(a[2]);
+    queue.formatSource = source;
+    queue.player = p.addr;
+    queue.cell = p.bqCell;
     stats.createPlayer++;
-    event("CreateAudioPlayer", { addr: p.addr });
+    event("CreateAudioPlayer", { addr: p.addr, formatSource: source,
+      numChannels: queue.format.numChannels,
+      samplesPerSec: queue.format.samplesPerSec,
+      bitsPerSample: queue.format.bitsPerSample,
+      numBuffers: queue.format.numBuffers ?? null });
     return SL_RESULT.SUCCESS;
   }
   function eng_CreateOutputMix(e) {
@@ -513,13 +655,74 @@ export function installSceneOpenSL({
   ];
 
   // ---- SLAndroidSimpleBufferQueueItf methods -------------------------------
+  /** Measure one PCM block and forward it to the sink.  The block is copied
+   *  out of guest memory here and nowhere else: the engine reuses the same
+   *  static buffer for every Enqueue, so a late read would see a refilled
+   *  block rather than the one that was enqueued. */
+  function captureBlock(ptrU64, sizeU64) {
+    // No PCM consumer (plain Node validator, ?audio=0): stay exactly as silent
+    // and as cheap as the model was before audio existed - no copy, no scan.
+    if (!sinkPcm) return null;
+    const size = Math.min(Number(sizeU64) || 0, MAX_BLOCK);
+    const ptr = Number(ptrU64) || 0;
+    if (!size || !ptr) { stats.pcmReadFailures++; return null; }
+    let bytes;
+    try { bytes = memRead(ptr, size); }
+    catch (e) { stats.pcmReadFailures++; queue.lastError = `mem_read: ${e.message || e}`; return null; }
+    if (!bytes || bytes.length !== size) {
+      stats.pcmReadFailures++;
+      queue.lastError = `short read ${bytes ? bytes.length : 0}/${size} at 0x${ptr.toString(16)}`;
+      return null;
+    }
+    const block = bytes instanceof Uint8Array ? new Uint8Array(bytes) : new Uint8Array(bytes);
+    const bits = queue.format.bitsPerSample;
+    let samples = 0, nonzero = 0, sumSq = 0;
+    if (bits === 8) {
+      for (let i = 0; i < block.length; i++) {
+        const v = (block[i] - 128) / 128;
+        if (v !== 0) nonzero++;
+        sumSq += v * v;
+        samples++;
+      }
+    } else {
+      const count = Math.floor(block.length / 2);
+      const bdv = new DataView(block.buffer, block.byteOffset, count * 2);
+      for (let i = 0; i < count; i++) {
+        const v = bdv.getInt16(i * 2, true) / 32768;
+        if (v !== 0) nonzero++;
+        sumSq += v * v;
+        samples++;
+      }
+    }
+    const rms = samples ? Math.sqrt(sumSq / samples) : 0;
+    stats.pcmBlocks++;
+    stats.pcmBytes += block.length;
+    stats.pcmSamples += samples;
+    stats.pcmNonzeroSamples += nonzero;
+    stats.pcmLastRms = rms;
+    stats.pcmLastNonzeroRatio = samples ? nonzero / samples : 0;
+    stats.pcmLastFrames = Math.floor(samples / queue.format.numChannels);
+    queue.bufferPtr = ptr;
+    queue.bufferSize = block.length;
+    noteBufferSize(block.length);
+    if (sinkPcm) {
+      try { sinkPcm(block, queue.format); }
+      catch (e) { queue.lastError = `onPcm: ${e.message || e}`; }
+    }
+    return block;
+  }
+
   function bq_Enqueue(e) {
     const a = argsOf(e);
     const p = playerFromCell(a[0]);
     if (p) { p.bqCount++; put32(p.addr + 0x24, p.bqCount); }
     stats.enqueues++;
-    event("Enqueue", { bytes: String(a[2]) }); // buf at a[1] is intentionally ignored
-    return SL_RESULT.SUCCESS;                   // no callback: silent sink
+    // a[1] = buffer address, a[2] = size in bytes (verified at img+0xeb730).
+    const block = captureBlock(a[1], a[2]);
+    event("Enqueue", { bytes: String(a[2]),
+      nonzero: block ? Number(stats.pcmLastNonzeroRatio.toFixed(6)) : null,
+      rms: block ? Number(stats.pcmLastRms.toFixed(6)) : null });
+    return SL_RESULT.SUCCESS; // the completion callback is runtime.pumpAudio()'s job
   }
   function bq_Clear(e) {
     const a = argsOf(e);
@@ -543,6 +746,10 @@ export function installSceneOpenSL({
     if (p) {
       p.bqCb = a[1]; p.bqCtx = a[2];
       put64(p.addr + 0x40, a[1]); put64(p.addr + 0x48, a[2]);
+      queue.callback = a[1];
+      queue.context = a[2];
+      queue.cell = a[0];
+      queue.callbackRegistered = a[1] !== 0n;
     }
     stats.callbacksRegistered++;
     event("BQRegisterCallback", { cb: "0x" + a[1].toString(16), ctx: "0x" + a[2].toString(16) });
@@ -600,6 +807,34 @@ export function installSceneOpenSL({
     return rec ? rec.fn(e) : undefined;
   }
 
+  /** The runtime's pump calls this after a successful guest callback.  It only
+   *  records telemetry: nothing here invokes guest code. */
+  function noteCallbackFired(info = {}) {
+    stats.callbacksFired++;
+    if (info.error) queue.lastError = String(info.error);
+    return stats.callbacksFired;
+  }
+
+  /** Read-only view for the runtime pump / probes. */
+  function queueState() {
+    return {
+      callback: queue.callback,
+      context: queue.context,
+      cell: queue.cell,
+      player: queue.player,
+      callbackRegistered: queue.callbackRegistered &&
+        queue.callback !== 0n && stats.playStateWrites > 0,
+      bufferPtr: queue.bufferPtr,
+      bufferSize: queue.bufferSize,
+      frameBytes: queue.bytesPerFrame,
+      framesPerBuffer: queue.framesPerBuffer,
+      bufferDurationMs: queue.bufferDurationMs,
+      format: { ...queue.format },
+      formatSource: queue.formatSource,
+      lastError: queue.lastError ?? null,
+    };
+  }
+
   function dispose() {
     if (!freeFn) return false;
     for (const p of allocations) {
@@ -616,7 +851,7 @@ export function installSceneOpenSL({
       `  slCreateEngine -> ${at(engineObject.addr)} (state REALIZED)`,
       `  object vtbl ${at(objectVtbl)} engine vtbl ${at(engineVtbl)}`,
       `  play vtbl ${at(playVtbl)} bq vtbl ${at(bqVtbl)}`,
-      `  ${targets.size} guest callable methods via bindTarget; callbacks never fire`,
+      `  ${targets.size} guest callable methods via bindTarget; completion callback runs only via runtime.pumpAudio()`,
       ...SL_IID_KEYS.map((k) => `  ${k}: uuid ${at(ids[k].uuid)} var ${ids[k].varAddr === null ? "-" : at(ids[k].varAddr)}`),
     ].join("\n");
   }
@@ -628,8 +863,9 @@ export function installSceneOpenSL({
     vtables: Object.freeze({
       object: objectVtbl, engine: engineVtbl, play: playVtbl, bq: bqVtbl,
     }),
-    stats, interfaceIds: ids, targets, byAddress, handlers,
+    stats, interfaceIds: ids, targets, byAddress, handlers, queue,
     slCreateEngine, dispatch, dispose, describe,
+    noteCallbackFired, queueState,
   };
 }
 

@@ -15,6 +15,7 @@
 
 import { evaluateEvidence } from "./evidence_gates.mjs";
 import { createDesktopControls, createDesktopDispatch, createEscapeGate, ignoreRepeatedEscape, isModifiedKeyEvent } from "./desktop_controls.mjs";
+import { createGamepadControls } from "./gamepad_controls.mjs";
 
 // ---------------------------------------------------------------------------
 // Repo-root-relative artifact URLs (works when the HTTP root is the repo root,
@@ -42,6 +43,9 @@ const URLS = {
 const QUERY = new URLSearchParams(location.search);
 const NO_STEP = QUERY.get("noStep") === "1";
 const STEP_BUDGET = Number(QUERY.get("stepBudget") || 250000);
+// ?audio=0 restores the pre-existing silent OpenSL path exactly: the object
+// model still counts buffers, nothing is copied out and no callback fires.
+const AUDIO_ENABLED = QUERY.get("audio") !== "0";
 const EXPECTED_SHA = (QUERY.get("expectedSha256") || "").toLowerCase();
 const EXPECTED_RUNTIME_SHA = (QUERY.get("expectedRuntimeSha256") || "").toLowerCase();
 const EXPECTED_MANIFEST_SHA = (QUERY.get("expectedManifestSha256") || "").toLowerCase();
@@ -177,6 +181,14 @@ window.__PB_STATIC = {
     });
   },
   setStage: (stage) => setStage(String(stage)),
+  // Audio telemetry: live object, refreshed from the shim + sink counters.
+  getAudio: () => {
+    const r = window.__PB_STATIC.runtime;
+    if (r && typeof r.refreshAudio === "function") {
+      try { r.refreshAudio(); } catch (_) { /* telemetry stays readable */ }
+    }
+    return window.__PB_STATIC.audio || null;
+  },
   runtime: null,
 };
 
@@ -191,6 +203,31 @@ function checkRuntimeHealth(stats) {
     threadTag: d.threadTag || null,
   }));
   const firstError = stats.errors?.[0];
+  const openSLQueue = stats.openSLQueue;
+  if (openSLQueue) {
+    // Audio counters straight from the OpenSL shim (same object the runtime
+    // pump mutates), never recomputed here.
+    const live = window.__PB_STATIC?.audio;
+    provenance.audio = {
+      state: live?.state ?? null,
+      enqueues: openSLQueue.enqueues || 0,
+      callbacksFired: openSLQueue.callbacksFired || 0,
+      pcmBlocks: openSLQueue.pcmBlocks || 0,
+      pcmBytes: openSLQueue.pcmBytes || 0,
+      rms: openSLQueue.pcmLastRms || 0,
+      nonzeroRatio: openSLQueue.pcmLastNonzeroRatio || 0,
+      readFailures: openSLQueue.pcmReadFailures || 0,
+      bufferDurationMs: live?.bufferDurationMs ?? null,
+      format: live?.format || null,
+      formatSource: live?.formatSource || null,
+      disabledReason: live?.disabledReason ?? null,
+      sink: live?.sink ? {
+        state: live.sink.state, worklet: live.sink.worklet,
+        framesFed: live.sink.framesFed, underruns: live.sink.underruns,
+        droppedFrames: live.sink.droppedFrames,
+      } : null,
+    };
+  }
   if (firstError) {
     if (!stopped) {
       // Keep the engine's recent OpenSL and GL calls with a recorded guest fault.
@@ -444,6 +481,9 @@ async function start() {
       wasmBytes, elfBytes, symbolMap, aliasMap, vfs, gl, onPresent,
       strict: true,
       width: canvas.width, height: canvas.height,
+      // ?audio=0 keeps the historical silent OpenSL sink (no PCM copy, no
+      // completion callback, no AudioContext).
+      audio: AUDIO_ENABLED,
       // The runtime forwards bridgeOptions into the GLES bridge, where
       // onPresent fires only on a real eglSwapBuffers from the guest.
       bridgeOptions: { onPresent, width: canvas.width, height: canvas.height },
@@ -456,9 +496,16 @@ async function start() {
   if (!runtime || typeof runtime !== "object")
     return fail("createSceneRuntime", new Error("runtime object was not returned"));
   window.__PB_STATIC.runtime = runtime;
+  // Live audio telemetry object owned by the runtime (state, enqueues,
+  // callbacksFired, bytesFed, rms, errors, disabledReason). Nothing in it is a
+  // snapshot: a probe reads the same object the runtime updates.
+  window.__PB_STATIC.audio = runtime.audio ||
+    { state: AUDIO_ENABLED ? "unavailable" : "off", enqueues: 0, callbacksFired: 0,
+      bytesFed: 0, rms: 0, errors: 0, disabledReason: "runtime exposes no audio telemetry" };
   log("createSceneRuntime returned; methods: " +
-      ["boot", "step", "dispatchPointer", "dispatchKey"]
-        .filter((m) => typeof runtime[m] === "function").join(", "));
+      ["boot", "step", "dispatchPointer", "dispatchKey", "pumpAudio", "resumeAudio"]
+        .filter((m) => typeof runtime[m] === "function").join(", ") +
+      `; audio=${AUDIO_ENABLED ? "enabled" : "off (?audio=0)"}`);
 
   provenance.bootStatus = "BOOTING";
   setStage("engine-boot");
@@ -690,6 +737,27 @@ async function start() {
   canvas.addEventListener("lostpointercapture", onLostCapture);
   for (const type of ["keydown", "keyup"])
     window.addEventListener(type, forwardKey);
+
+  // Audio may only start inside a real user gesture, so the sink is created
+  // (and the AudioContext resumed) on the first pointerdown/keydown and never
+  // before.  Without a gesture the ring buffer still records PCM and the
+  // engine keeps mixing; there is simply no output device yet.
+  let audioGestureDone = false;
+  function resumeAudioOnGesture(kind) {
+    if (audioGestureDone) return;
+    audioGestureDone = true;
+    window.removeEventListener("pointerdown", onAudioGesture, true);
+    window.removeEventListener("keydown", onAudioGesture, true);
+    if (typeof runtime?.resumeAudio !== "function") return;
+    Promise.resolve(runtime.resumeAudio()).then((ok) => {
+      const audio = window.__PB_STATIC.audio;
+      log(`audio resume (${kind}) -> ${ok ? "running" : "not running"}` +
+        (audio && audio.state ? `; state=${audio.state}` : ""));
+    }).catch((err) => log(`audio resume failed: ${err.message || err}`));
+  }
+  function onAudioGesture(e) { resumeAudioOnGesture(e.type); }
+  window.addEventListener("pointerdown", onAudioGesture, true);
+  window.addEventListener("keydown", onAudioGesture, true);
   window.addEventListener("blur", () => {
     cancelActivePointers("blur");
     escapeGate.clear();
@@ -822,6 +890,20 @@ async function start() {
   });
   syncDesktopButton();
 
+  // ---- Gamepad -----------------------------------------------------------
+  // Polled independently of pointer lock, but every emitted contact is gated by
+  // captureActive(): a pad can never steer the menus. Start requests the same
+  // mouse+WASD capture the toolbar button owns, so there is one capture path.
+  const gamepadControls = createGamepadControls({
+    controls: desktopControls,
+    isActive: captureActive,
+    requestActivation: () => { if (desktopButton && !captureActive()) desktopButton.click(); },
+    log,
+  });
+  window.__PB_STATIC.gamepad = gamepadControls;
+  gamepadControls.start();
+  log(`gamepad controls: ${gamepadControls.status.supported ? "polling" : "API unavailable"}`);
+
   // Continuous stepping keeps the JSPI runtime progressing; presentation is
   // still signalled only by real guest EGL swaps through onPresent. step() is
   // async (JSPI can suspend for thousands of ticks): only one slice may be in
@@ -836,6 +918,14 @@ async function start() {
         await runtime.step({ budget: STEP_BUDGET });
         provenance.steps++;
         healthy = checkRuntimeHealth(runtime.stats);
+      }
+      // Drive the guest buffer-queue completion callback so the engine's mixer
+      // refills its OpenSL queue.  The runtime paces itself from the real
+      // buffer duration (23.2 ms for 4096 bytes at 44.1 kHz/16-bit/stereo), so
+      // calling it every frame does not mean pumping every frame.  It is a
+      // hard-guarded shell: it never throws and disables itself on a fault.
+      if (typeof runtime.pumpAudio === "function") {
+        try { runtime.pumpAudio(); } catch (err) { log(`pumpAudio error: ${err.message || err}`); }
       }
     } catch (err) {
       recordRuntimeError("step()", err);

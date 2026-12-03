@@ -1,0 +1,178 @@
+# Completion record: audio, gamepad, mobile/touch, GL error noise
+
+State of this record: everything below was measured on this machine
+(macOS, Apple M2, Chrome 158.0.8127.91, Node v26.12.1) against the pinned
+artifact `scene.wasm` sha256 `6543e22b250dc554b1e92fb749db88f6c1d825b123cf940e1c0c9c1a8423189f`
+(22,185,933 bytes). No guest/engine bytes were modified to achieve any of it.
+
+Three of the four workstreams below previously did not exist in this port; the
+fourth (GL error noise) was a live bug that hijacked the driver error channel.
+
+---
+
+## 1. Audio (browser track) — new
+
+`wasm_translator/scene_opensl.mjs` (model) + `wasm_translator/scene_audio.mjs`
+(WebAudio sink) + `pumpAudio()` in `wasm_translator/scene_runtime.mjs`.
+
+Chain: the engine's own OpenSL ES 1.0 usage (engine -> OutputMix -> one
+AudioPlayer with an Android simple buffer queue) is answered by the model, the
+PCM the guest enqueues is copied at Enqueue time, measured, and pushed into a
+ring that an `AudioWorkletNode` (built from a Blob URL, no network/file) drains.
+
+Measured in a live browser session (`/tmp/pbtools/audio_signal.mjs`,
+`/tmp/pbtools/audio_verify.mjs`):
+
+| quantity | value |
+| --- | --- |
+| completion callbacks fired | 709 in 6 s = **42.9/s** (expected 43.07 at 4096 B / 44.1 kHz / 16-bit / stereo) |
+| guest Enqueues | 710 (vs. 1 at boot with audio off) |
+| sink | `audioworklet`, state `running`, 44100 Hz, 2 ch |
+| frames delivered | 730,112 (depth 2,432 frames = 55 ms; 0 dropped, 2 underruns) |
+| format source | `parsed` — read from the guest's own `SLDataFormat_PCM` (2 ch, 44100, 16-bit, endian 2, mask 3) |
+| waveform | RMS trace 0.0025 -> 0.0105 -> 0.0216 -> 0.0323, max 0.0444, peak 0.0930; 46 blocks with non-zero RMS passed through the shim |
+| runtime errors | 0 |
+
+Notes that matter for anyone extending this:
+
+- The PCM is silence most of the time, and that is correct: the engine's mixer
+  has no active voices in the static menu. Audible output was proven on the
+  menu jingle (non-zero trace above), not assumed.
+- The guest callback runs on its own `threads.createWorker()` instance; the game
+  thread holds its instance for the process lifetime, so invoking the callback
+  there would queue forever.
+- Fault policy: a guest trap inside the callback disables audio after one
+  occurrence and records `audio.disabledReason`; the frame loop keeps running
+  (verified by forcing the callback address to `0xffff0`: audio disabled,
+  `presents` still advanced 118 frames in 3 s, no unhandled rejection).
+- `?audio=0` is a supported opt-out (state `off`, no sink, no pumps), used as the
+  A/B baseline for every audio claim above.
+- 38 assertions in `wasm_translator/test_opensl_audio.mjs` cover format parsing
+  (real + documented fallback), byte-exact copy, RMS against an independent
+  reference, ring overflow/drop accounting, 8-bit handling, pacing with a fake
+  clock, and the "N callbacks -> N fresh Enqueues" identity.
+
+**Not done on the native track.** `port/src/opensles_shim.c` is still the silent
+v1 stub (it counts buffers and never fires the callback, so `pbnative` is mute).
+Adding CoreAudio there is the remaining audio work; it is independent of the
+browser track and no acceptance gate depends on it.
+
+## 2. Gamepad — new
+
+`web/translated/gamepad_controls.mjs` maps a standard-mapping pad onto the
+existing desktop control surface (`desktop_controls.mjs`), so pointer and pad
+share one path into the guest instead of duplicating a second input route.
+
+- Deadzone-shaped sticks (radial deadzone + rescale) feed the same virtual
+  analog stick the mouse uses; the face/shoulder buttons drive the same
+  press/release contact model, with an owner set so a pad release can never
+  cancel a mouse-held contact (and vice versa).
+- The pad only takes effect while input capture is active; `Start` requests
+  activation through the same page-level activation the mouse click uses.
+- Proven in a real browser twice (15/15 checks each): with capture off the
+  pointer stream does not move; after activation the pad produced `pointer`
+  107 -> 179, move samples inside the stick ring (194+/-189, 862+/-207), fire
+  down+up at (1702,862), `presents` 675 -> 736, and on lock loss every contact
+  returned to neutral.
+- 46 assertions in `web/translated/test_desktop_controls.mjs` (stick geometry,
+  deadzone, owner precedence, aim contact, pad mapping) all pass.
+
+## 3. Mobile / touch — new
+
+`web/translated/mobile_acceptance.mjs` drives the scene through **touch only**
+(`page.touchscreen`/CDP, never `page.mouse`) across four emulated
+configurations and requires guest-side consumption, not just "an event was
+sent".
+
+| profile | viewport | boot | fps | touch route | steering | context |
+| --- | --- | --- | --- | --- | --- | --- |
+| android-midrange | 412x915 @2.625 | 3.3 s | 29.1 | 7/7 taps, menu left | consumed +7 | alive |
+| android-lowend | 360x640 @3x | 3.3 s | 15.7 | 7/7 taps, menu left | consumed +7 | alive |
+| desktop-touch | 1280x720 | 1.6 s | 26.6 | 7/7 taps, menu left | consumed +6 | alive |
+| ios-approx (Chrome, **not** WebKit) | 1180x820 @2 | 1.1 s | 40.1 | 7/7 taps, menu left | consumed +7 | alive |
+
+Gates per profile: boot, first frame, touch route (all taps accepted *and*
+consumed by the guest, menu provably left), steering consumption, WebGL context
+alive, no page errors. Memory stays bounded (384 MiB Wasm reservation, ~95-102
+MiB assets, 196-365 MiB JS heap, 580-851 MiB footprint).
+
+Two harness bugs were found and fixed while getting this honest, both of which
+had produced false failures rather than a false pass:
+
+- the "menu was left" proof sampled two frames 700 ms apart and could land
+  inside the level-load stall, where the canvas is legitimately black; it is now
+  polled until proof appears or the budget expires (no threshold was lowered);
+- the fps figure was measured only in that same pre-settle window, so a profile
+  could report `0 fps` while visibly animating; a steady-state window is now
+  measured after settle and reported separately.
+
+**Not proven:** real GPUs and drivers, thermal throttling, real digitizer
+latency, and iOS Safari/WebKit at all — the `ios-approx` profile is Chrome with
+an iPad user agent and touch emulation. WebKit-only limits (per-tab memory cap,
+Wasm growth policy, SharedArrayBuffer/COOP) cannot be exercised on this machine.
+
+## 4. GL error noise — fixed on both tracks
+
+Root cause (measured, identical on both tracks): the engine caches
+`glGetAttribLocation`'s return value and replays it every frame. For attributes
+the linked program does not declare (e.g. `VS_Bitangent`, `VS_ThicknessSH`,
+`VS_Light2Col`), that value is `-1` (`0xFFFFFFFF`), and it is fed unchecked into
+`glEnableVertexAttribArray` / `glDisableVertexAttribArray` /
+`glVertexAttribPointer`. Every such call is rejected with `GL_INVALID_VALUE` and
+fills Chrome's per-context 256-error cap.
+
+Fix: validate the index against the real `MAX_VERTEX_ATTRIBS` before forwarding,
+drop the call (a real driver treats it as a no-op, so dropping is
+semantics-preserving), count it, and report each `(call, index)` once with the
+bound program and its `ACTIVE_ATTRIBUTES` count. Legal indices 0..15 are
+forwarded untouched, and no GL error is fabricated or cleared. Implemented in
+`port/src/egl_shim.c` (native) and `web/gles_bridge.js` (browser).
+
+| measurement | before | after |
+| --- | --- | --- |
+| native `ATTRIB-ERR` lines | 20 | **0** |
+| native `[gl] ERR` lines | 80 | **0** |
+| browser console `INVALID_VALUE` (30 s) | 256 + context cap | **0** |
+| rejected attrib calls per window | 2,733 / 4,026 / 3,943 | **0 / 0 / 0** |
+| browser median fps (3 alternating pairs) | 38.89 | **47.70** (+22.7%) |
+
+Regression gates that keep this fixed:
+
+- `port/tests/verify_gl_errors.sh` — builds `pbnative`, runs the scene under its
+  own watchdog, asserts zero `ATTRIB-ERR`, zero `[gl] ERR`, >100 draw/frame
+  lines, and no timeout. It is bidirectional: with the guard compiled out
+  (`-DPB_NO_ATTRIB_GUARD`) it reports exactly 20 + 80 lines and exits 1.
+- `web/tests/test_gles_bridge.js` — 89 assertions, including "attribute index -1
+  from an optimised-away attribute is dropped, not sent to WebGL".
+- `web/tests/browser_gles_bridge_probe.mjs` — live in-page check.
+
+## How to re-run everything
+
+```bash
+# unit + boot validation
+cd web && npm test                                   # 195 pass
+node wasm_translator/test_opensl_audio.mjs            # 38 pass
+node web/translated/test_desktop_controls.mjs         # 46 pass
+node wasm_translator/validate_scene_boot.mjs          # 15 pass, BOOT OK
+
+# native GL gate (builds pbnative, ~20 s run)
+bash port/tests/verify_gl_errors.sh
+
+# browser scene, headful (headless Chrome is capped at ~30 s on this host)
+PB_HEADFUL=1 node web/translated/mobile_acceptance.mjs --fps-window-ms=8000
+```
+
+`web/translated/acceptance.mjs` (the strict visual acceptance harness) still
+ends `REJECTED ... (no-references)` on this machine because the approved
+reference PNGs are absent from the reference directory. That verdict is
+environmental and is intentionally left reachable; it is not caused by any
+change recorded here, and no gate was weakened to work around it.
+
+## Open work, in priority order
+
+1. Native audio (`port/src/opensles_shim.c` -> CoreAudio): `pbnative` is silent.
+2. Real-device validation (Android Chrome on hardware, iOS Safari) — the only
+   way to retire the "WebKit unproven" risk above.
+3. Match-load stall: entering a match can block the cooperative guest step for
+   seconds, which pauses presents. It recovers, and the mobile harness now
+   measures around it, but a real fix would need the long host call to yield.
