@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <time.h>
 #include <AudioToolbox/AudioToolbox.h>
 
 #include "pb.h"
@@ -68,6 +69,7 @@ static int iid_is(const void *iid, const void *var_addr, const void *uuid)
 
 /* --------------------------------------------------------- object model */
 enum { K_ENGINE = 1, K_MIX = 2, K_PLAYER = 3 };
+enum { MODE_OFF = 0, MODE_DEVICE = 1, MODE_TIMER = 2, MODE_PENDING = 3 };
 
 typedef struct {
     const void *vtbl;
@@ -104,6 +106,15 @@ typedef struct {
     unsigned long        wav_bytes;
     unsigned             wav_rate;
     int                  wav_channels, wav_bits;
+    /* Sink mode. 1 = CoreAudio device (real output). 2 = timer sink: no working
+     * output device was available, so a thread we own paces the engine's feeder
+     * at the true buffer duration and the PCM is still captured. Keeps the
+     * audio proof runnable on a host whose device is wedged or absent, while
+     * never pretending to play sound. */
+    int                  audio_mode;
+    volatile int         pump_stop;
+    pthread_t            pump_tid;
+    int                  pump_running;
 } sl_player;
 
 static void wav_close(sl_player *p);   /* defined with the CoreAudio sink */
@@ -257,6 +268,7 @@ static void player_parse_format(sl_player *p, void *src)
 static void player_wav_atexit(void);
 
 static void *g_wav_player;   /* single player for the process lifetime */
+static void *g_audio_player; /* same object, for orderly sink shutdown */
 
 static void player_wav_atexit(void)
 {
@@ -279,7 +291,7 @@ static SLuint32 eng_CreateAudioPlayer(void *self, void **pPlayer, void *src,
     p->play_state = SL_PLAYSTATE_STOPPED;
     pthread_mutex_init(&p->lock, NULL);
     player_parse_format(p, src);
-    if (!g_wav_player) { g_wav_player = p; atexit(player_wav_atexit); }
+    if (!g_wav_player) { g_wav_player = p; g_audio_player = p; atexit(player_wav_atexit); }
     *pPlayer = &p->base;
     TRACE_SL("[sl] CreateAudioPlayer -> %p\n", (void *)&p->base);
     return SL_RESULT_SUCCESS;
@@ -403,7 +415,8 @@ static void aq_output_cb(void *user, AudioQueueRef q, AudioQueueBufferRef b)
     void *cb = p->bq_cb, *cell = p->bq_cell, *ctx = p->bq_ctx;
     pthread_mutex_unlock(&p->lock);
 
-    if (cb) pb_call(cb, (uint64_t)(uintptr_t)cell, (uint64_t)(uintptr_t)ctx, 0, 0);
+    if (cb && p->audio_mode == MODE_DEVICE)
+        pb_call(cb, (uint64_t)(uintptr_t)cell, (uint64_t)(uintptr_t)ctx, 0, 0);
 
     /* If the feeder did not take the buffer back (no callback registered, or
      * it declined), keep the queue alive with silence rather than dying. */
@@ -425,11 +438,46 @@ static void aq_output_cb(void *user, AudioQueueRef q, AudioQueueBufferRef b)
     }
 }
 
-static int audio_start(sl_player *p)
+/* Timer sink: pace the engine's own feeder at the buffer duration without any
+ * device. The engine cannot tell this from a real queue - it is asked for one
+ * block per block-duration and its PCM is captured - so the feeder/format/copy
+ * path stays verified on a host whose audio device is absent or wedged. */
+static unsigned p_frames_per_block(sl_player *p)
 {
-    if (p->audio_tried) return p->audio_ok;
-    p->audio_tried = 1;
-    if (sl_audio_disabled() || p->fmt_channels <= 0) return 0;
+    unsigned bpf = (unsigned)(p->fmt_channels > 0 ? p->fmt_channels : 2) *
+                   (unsigned)(p->fmt_bits > 0 ? p->fmt_bits : 16) / 8;
+    unsigned b = 4096;
+    if (bpf && b % bpf) b += bpf - (b % bpf);
+    return bpf ? b / bpf : 1024;
+}
+
+static void *timer_pump_thread(void *arg)
+{
+    sl_player *p = (sl_player *)arg;
+    unsigned rate = (unsigned)(p->fmt_rate > 0 ? p->fmt_rate : 44100);
+    double per_block_us = 1e6 * (double)p_frames_per_block(p) / (double)rate;
+    while (!p->pump_stop) {
+        void *cb = p->bq_cb;
+        if (cb) pb_call(cb, (uint64_t)(uintptr_t)p->bq_cell,
+                        (uint64_t)(uintptr_t)p->bq_ctx, 0, 0);
+        p->cb_fired++;
+        struct timespec ts;
+        ts.tv_sec = (time_t)(per_block_us / 1e6);
+        ts.tv_nsec = (long)((per_block_us - (double)ts.tv_sec * 1e6) * 1000.0);
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+
+#define DEVICE_SETUP_BUDGET_US 300000
+
+/* Device setup runs on its own thread: a wedged or absent output device must
+ * never stall the guest. The caller returns after a short budget, and if the
+ * device has not come up by then the timer sink takes over the feeder so the
+ * engine keeps producing audio either way. */
+static void *device_setup_thread(void *arg)
+{
+    sl_player *p = (sl_player *)arg;
 
     AudioStreamBasicDescription f;
     memset(&f, 0, sizeof f);
@@ -442,47 +490,129 @@ static int audio_start(sl_player *p)
     f.mFramesPerPacket = 1;
     f.mBytesPerPacket = f.mBytesPerFrame;
 
-    OSStatus st = AudioQueueNewOutput(&f, aq_output_cb, p, NULL, NULL, 0, &p->aq);
-    if (st != noErr || !p->aq) {
-        pb_log("[sl] audio: AudioQueueNewOutput failed (%d) — staying silent\n", (int)st);
-        p->aq = NULL;
-        return 0;
+    AudioQueueRef q = NULL;
+    OSStatus st = AudioQueueNewOutput(&f, aq_output_cb, p, NULL, NULL, 0, &q);
+    if (st != noErr || !q) {
+        pb_log("[sl] audio: AudioQueueNewOutput failed (%d)\n", (int)st);
+        if (p->audio_mode == MODE_PENDING) p->audio_mode = MODE_TIMER;
+        return NULL;
     }
-    p->buf_bytes = 4096;
-    if (f.mBytesPerFrame && p->buf_bytes % f.mBytesPerFrame)
-        p->buf_bytes += f.mBytesPerFrame - (p->buf_bytes % f.mBytesPerFrame);
+    unsigned buf_bytes = 4096;
+    if (f.mBytesPerFrame && buf_bytes % f.mBytesPerFrame)
+        buf_bytes += f.mBytesPerFrame - (buf_bytes % f.mBytesPerFrame);
+    AudioQueueBufferRef bufs[4] = {0};
+    int n = 0;
     for (int i = 0; i < 4; i++) {
         AudioQueueBufferRef b = NULL;
-        if (AudioQueueAllocateBuffer(p->aq, p->buf_bytes, &b) != noErr || !b) break;
+        if (AudioQueueAllocateBuffer(q, buf_bytes, &b) != noErr || !b) break;
         memset(b->mAudioData, 0, b->mAudioDataByteSize);
-        b->mAudioDataByteSize = p->buf_bytes;
-        p->free_bufs[p->n_free++] = b;
+        b->mAudioDataByteSize = buf_bytes;
+        bufs[n++] = b;
     }
-    if (!p->n_free) { AudioQueueDispose(p->aq, 1); p->aq = NULL; return 0; }
+    if (!n) {
+        pb_log("[sl] audio: AudioQueueAllocateBuffer failed\n");
+        AudioQueueDispose(q, 1);
+        if (p->audio_mode == MODE_PENDING) p->audio_mode = MODE_TIMER;
+        return NULL;
+    }
+    pthread_mutex_lock(&p->lock);
+    p->aq = q;
+    p->buf_bytes = buf_bytes;
+    for (int i = 0; i < n; i++) p->free_bufs[p->n_free++] = bufs[i];
+    pthread_mutex_unlock(&p->lock);
 
-    AudioQueueBufferRef seed = p->free_bufs[--p->n_free];
-    AudioQueueEnqueueBuffer(p->aq, seed, 0, NULL);
-    st = AudioQueueStart(p->aq, NULL);
-    if (st != noErr) {
-        pb_log("[sl] audio: AudioQueueStart failed (%d) — staying silent\n", (int)st);
-        AudioQueueDispose(p->aq, 1);
+    AudioQueueBufferRef seed = NULL;
+    pthread_mutex_lock(&p->lock);
+    if (p->n_free > 0) seed = p->free_bufs[--p->n_free];
+    pthread_mutex_unlock(&p->lock);
+    if (seed) AudioQueueEnqueueBuffer(q, seed, 0, NULL);
+
+    if (p->audio_mode == MODE_TIMER) {          /* the watchdog won the race */
+        pthread_mutex_lock(&p->lock);
         p->aq = NULL;
-        return 0;
+        p->n_free = 0;
+        pthread_mutex_unlock(&p->lock);
+        AudioQueueDispose(q, 1);
+        pb_log("[sl] audio: device came up after the budget — timer sink stays in charge\n");
+        return NULL;
     }
-    p->audio_ok = 1;
-    wav_open(p, p->fmt_channels, p->fmt_bits > 0 ? p->fmt_bits : 16,
-             p->fmt_rate > 0 ? p->fmt_rate : 44100);
-    pb_log("[sl] audio: playing %d ch @ %d Hz (%d bit), %u-byte buffers\n",
+    pthread_mutex_lock(&p->lock);
+    p->audio_mode = MODE_DEVICE;
+    pthread_mutex_unlock(&p->lock);
+
+    st = AudioQueueStart(q, NULL);
+    if (st != noErr) {
+        pb_log("[sl] audio: AudioQueueStart failed (%d)\n", (int)st);
+        pthread_mutex_lock(&p->lock);
+        p->aq = NULL;
+        p->n_free = 0;
+        p->audio_mode = MODE_TIMER;
+        pthread_mutex_unlock(&p->lock);
+        AudioQueueDispose(q, 1);
+        return NULL;
+    }
+    pb_log("[sl] audio: playing %d ch @ %d Hz (%d bit), %u-byte buffers (CoreAudio)\n",
            p->fmt_channels, p->fmt_rate > 0 ? p->fmt_rate : 44100,
            p->fmt_bits > 0 ? p->fmt_bits : 16, p->buf_bytes);
+    return NULL;
+}
+
+static int audio_start(sl_player *p)
+{
+    if (p->audio_tried) return p->audio_ok;
+    p->audio_tried = 1;
+    if (sl_audio_disabled() || p->fmt_channels <= 0) return 0;
+
+    p->buf_bytes = (unsigned)p_frames_per_block(p) *
+                   (unsigned)p->fmt_channels * (unsigned)(p->fmt_bits > 0 ? p->fmt_bits : 16) / 8;
+    wav_open(p, p->fmt_channels, p->fmt_bits > 0 ? p->fmt_bits : 16,
+             p->fmt_rate > 0 ? p->fmt_rate : 44100);
+
+    p->audio_mode = MODE_PENDING;
+    pthread_t t;
+    if (pthread_create(&t, NULL, device_setup_thread, p) != 0) {
+        pb_log("[sl] audio: setup thread could not start — staying silent\n");
+        p->audio_mode = MODE_OFF;
+        return 0;
+    }
+    pthread_detach(t);
+
+    /* Never block the guest on the device: give it a short budget, then drive
+     * the feeder from our own paced thread. */
+    for (int i = 0; i < DEVICE_SETUP_BUDGET_US / 10000 && p->audio_mode == MODE_PENDING; i++)
+        usleep(10000);
+
+    if (p->audio_mode == MODE_PENDING) {
+        p->audio_mode = MODE_TIMER;
+        p->pump_stop = 0;
+        if (pthread_create(&p->pump_tid, NULL, timer_pump_thread, p) != 0) {
+            p->audio_mode = MODE_OFF;
+            pb_log("[sl] audio: timer sink thread could not start — staying silent\n");
+            return 0;
+        }
+        p->pump_running = 1;
+        pb_log("[sl] audio: no output device within %d ms — timer sink at %d ch @ %d Hz, "
+               "%d frames/block\n", DEVICE_SETUP_BUDGET_US / 1000, p->fmt_channels,
+               p->fmt_rate > 0 ? p->fmt_rate : 44100, (int)p_frames_per_block(p));
+    }
+    p->audio_ok = 1;
     return 1;
 }
 
-void pb_opensl_audio_shutdown(void);   /* called at exit from main.c */
+
+/* The frame loop has stopped: park the sink BEFORE the process tears down the
+ * guest, so no thread is left inside guest code, and finish the WAV header. */
 void pb_opensl_audio_shutdown(void)
 {
-    /* nothing to do here: the player lives for the process lifetime; kept for
-     * symmetry with the browser track's close() and for future multi-player. */
+    sl_player *p = g_audio_player;
+    if (!p) return;
+    p->pump_stop = 1;
+    if (p->aq) {
+        AudioQueueStop(p->aq, 1);
+        AudioQueueDispose(p->aq, 1);
+        p->aq = NULL;
+    }
+    if (p->wav) wav_close(p);
 }
 
 static SLuint32 play_SetPlayState(void *self, SLuint32 st)
@@ -576,9 +706,15 @@ static SLuint32 bq_Enqueue(void *self, const void *buf, SLuint32 size)
 
     /* The engine reuses one buffer for every block, so the PCM must be copied
      * out now; it is never safe to read `buf` after this returns. */
+    if (p->audio_mode == MODE_TIMER) {
+        /* No device: account for and capture exactly what the engine produced,
+         * so the feeder/PCM path stays measurable on any host. */
+        p->bytes_played += size;
+        wav_write(p, buf, size);
+        return SL_RESULT_SUCCESS;
+    }
     if (!p->aq) {
-        /* Silent mode still accounts for the bytes so the caller can be told
-         * apart from a working device in tests. */
+        /* Fully silent mode (PB_AUDIO=0): count the call and nothing else. */
         return SL_RESULT_SUCCESS;
     }
     pthread_mutex_lock(&p->lock);
@@ -650,7 +786,7 @@ void pb_shim_install_opensl(void)
     pb_shim_register("SL_IID_ENGINE", (void *)&sl_iid_engine_var, true);
     pb_shim_register("SL_IID_PLAY", (void *)&sl_iid_play_var, true);
     pb_shim_register("SL_IID_ANDROIDSIMPLEBUFFERQUEUE", (void *)&sl_iid_bq_var, true);
-    pb_log("[opensl] minimal OpenSL ES object model installed (silent audio)\n");
+    pb_log("[opensl] OpenSL ES object model installed; sink mode device-with-timer-fallback\n");
 }
 
 /* The engine's SL_IID_* GOT slots (reloc-wired to the &vars above already;

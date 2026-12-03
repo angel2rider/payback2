@@ -69,6 +69,16 @@ engine's reused buffer, and fires the registered completion callback from the
 queue thread through `pb_call` — the same re-entry Android gives the engine.
 Measured: 43.1 callbacks/s against the arithmetic 43.07, peak -20.6 dBFS,
 RMS 349-427, with a real music envelope (silence, then 76 -> 1111 -> decay).
+Sink setup runs on its own thread with a 300 ms budget, so a wedged or absent
+output device can never stall the guest: on this host CoreAudio itself wedged
+mid-session (`afplay` on a system sound now times out, and `RemoteAUHost` has
+been resident for fifteen hours), and blocking `AudioQueueNewOutput` on the
+guest's thread would have frozen the match. When the device does not come up in
+time the sink falls back to a **timer sink** - a thread we own pacing the same
+feeder at the true buffer duration, still capturing PCM - and says so in one
+line: `audio: no output device within 300 ms — timer sink at 2 ch @ 44100 Hz,
+1024 frames/block`. The mode is never guessed: the gate prints `sink mode:
+device|timer` and asserts the same cadence, format and PCM floors either way.
 `PB_AUDIO=0` restores the old silent-object behaviour and `PB_SL_WAV=<path>`
 captures exactly the PCM handed to the device. Gate:
 `port/tests/verify_native_audio.sh`, which fails the old stub and proves itself
