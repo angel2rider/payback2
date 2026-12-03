@@ -248,6 +248,39 @@ async function frameSample(page) {
     };
     const minimapRim = rimHits(19.4, 19.5, 14.6);
     const rightHud = redFraction([0.78, 0, 1, 0.34]);
+    // The engine composites a bright saturated plate hard against the top-left
+    // corner. The (19.4,19.5) r=14.6 ring above turned out to read scenery (it
+    // scored higher on menus than on gameplay), so it stays only as the legacy
+    // diagnostic it proved to be. Geometry and thresholds match
+    // web/translated/acceptance.mjs, where they were measured: core luma
+    // 173-184 over a 49-52 surround, 17-19 of 24 angles lit, on live frames.
+    const HUD_PLATE = { cx: 6.5, cy: 6.0, ix: 3.1, iy: 2.9, ox: 7.0, oy: 7.0,
+      dx: 1.5, dy: 2.0, luma: 150 };
+    const hudPlate = () => {
+      const at = (x, y) => {
+        const px = Math.round(x), py = Math.round(y);
+        if (px < 0 || py < 0 || px >= W2 || py >= H2) return null;
+        const i = (py * W2 + px) * 4;
+        return (e[i] + e[i + 1] + e[i + 2]) / 3;
+      };
+      const core = [], ring = [];
+      let hits = 0;
+      for (let i = 0; i < 24; i++) {
+        const a = i * Math.PI / 12;
+        const inside = at(HUD_PLATE.cx + HUD_PLATE.ix * Math.cos(a),
+          HUD_PLATE.cy + HUD_PLATE.iy * Math.sin(a));
+        const outside = at(HUD_PLATE.cx + HUD_PLATE.ox * Math.cos(a) + HUD_PLATE.dx,
+          HUD_PLATE.cy + HUD_PLATE.oy * Math.sin(a) + HUD_PLATE.dy);
+        if (inside === null || outside === null) continue;
+        core.push(inside);
+        ring.push(outside);
+        if (inside > HUD_PLATE.luma) hits++;
+      }
+      const avg = l => l.reduce((x, y) => x + y, 0) / (l.length || 1);
+      const c = avg(core), r = avg(ring);
+      return { hits, core: +c.toFixed(1), ring: +r.toFixed(1), delta: +(c - r).toFixed(1) };
+    };
+    const plate = hudPlate();
     // Diagnostic only: where is the brightest ring in the top-left quadrant?
     // Reported when the native rim geometry above does not fire.
     let ringBest = { cx: null, cy: null, r: null, hits: 0 };
@@ -262,7 +295,7 @@ async function frameSample(page) {
     return {
       available: true, grid, width: W, height: H,
       meanLuma: +(sum / (W * H)).toFixed(1), uniqueColors: colors.size,
-      hud: { minimapRim, rightHud, present: minimapRim >= 10 && rightHud >= 0.02 },
+      hud: { minimapRim, rightHud, plate, present: plate.hits >= 12 && plate.delta >= 90 },
       ringBest,
       canvas: { backingStore: [src.width, src.height],
         css: (() => { const b = src.getBoundingClientRect();
