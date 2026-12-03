@@ -22,7 +22,13 @@ In desktop Chrome, open **PLAY → Campaign → Crook → One Man Army**. Dismis
 
 The static build fixes stretched characters by correctly sign-extending the packed rotations used for their inverse-bind poses. The rebuilt `scene.wasm` (SHA-256 `6543e22b250dc554b1e92fb749db88f6c1d825b123cf940e1c0c9c1a8423189f`) passed all 15 strict startup checks with 841 local assets. Headed Chrome captures show intact characters in the Brawl flyby and during the match.
 
-Android Chrome and iPhone Safari gameplay remain untested on devices. A visible macOS WKWebView reached a fresh menu; that check covered WebKit startup on desktop. The browser build uses a fixed 384 MiB Wasm memory and prefetches about 107 MiB of assets. Serve it over HTTPS when opening from another device so the Web Crypto integrity checks work.
+Audio is real, not stubbed: the port answers the engine's own OpenSL ES usage and plays the PCM it enqueues through an `AudioWorklet`, at the format the engine itself requests. Measured at 42.9 completion callbacks/s (4096 B / 44.1 kHz / 16-bit / stereo = 23.22 ms per buffer) with a non-zero waveform crossing mixer -> queue -> ring -> worklet. Browsers require a click or key press before audio may start, so the sink resumes on the first interaction; add `?audio=0` to run without it.
+
+Gamepads work through the standard-mapping Gamepad API on the same control surface as mouse and keyboard: left stick moves, right stick aims, triggers and face buttons fire and act, `Start` requests input capture from the page.
+
+Touch and mobile layouts are measured, not assumed. `node web/translated/mobile_acceptance.mjs` drives four emulated profiles (Android mid-range 412x915@2.625, small low-end 360x640@3, desktop-touch hybrid 1280x720, iPad-UA approximation 1180x820) through a touch-only menu route plus a touch D-pad drag. All four boot the 384 MiB Wasm scene (first frame 0.9-3.2 s), complete the 7-tap route with every tap consumed by the guest game thread, and consume the steering drag; 29-43 fps with 4-6x main-thread CPU throttling on an Apple M2, ~90-102 MiB of assets and 188-275 MiB JS heap (~572-750 MiB footprint).
+
+This remains Chrome emulation on a laptop. Real Android and iOS hardware, real GPUs and digitizers, thermals and battery, and WebKit (iPhone Safari) in particular are still untested - an iPad user agent in Chrome is not WebKit. The browser build uses a fixed 384 MiB Wasm memory and prefetches about 107 MiB of assets, which is the first thing a low-end device will push against; serve it over HTTPS when opening from another device so the Web Crypto integrity checks work. [AUDIO_INPUT_COMPLETION.md](AUDIO_INPUT_COMPLETION.md) records exactly what was measured for audio, input and mobile, with the commands to re-run each check.
 
 See `WEB_PORT_HANDOFF.md` for the history of the separate emulator-based browser build.
 
