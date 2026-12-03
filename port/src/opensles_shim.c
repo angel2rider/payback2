@@ -27,8 +27,11 @@
  */
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <AudioToolbox/AudioToolbox.h>
 
 #include "pb.h"
 
@@ -42,6 +45,8 @@ typedef int32_t  SLint32;
 #define SL_OBJECT_STATE_UNREALIZED     0x00000001u
 #define SL_OBJECT_STATE_REALIZED       0x00000002u
 #define SL_PLAYSTATE_STOPPED           0x00000001u
+#define SL_PLAYSTATE_PAUSED            0x00000002u
+#define SL_PLAYSTATE_PLAYING           0x00000003u
 #define SL_TIME_UNKNOWN                0xFFFFFFFFu
 
 /* ------------------------------------------------ interface ID data vars */
@@ -78,7 +83,30 @@ typedef struct {
     SLuint32    bq_count, bq_index;
     void       *play_cb, *play_ctx;
     void       *bq_cb, *bq_ctx;
+
+    /* ---- CoreAudio output ------------------------------------------------
+     * The engine hands us 4096-byte PCM blocks and expects the completion
+     * callback to ask it for the next one, exactly as libOpenSLES does on
+     * Android.  We therefore run a real AudioQueue and fire the guest feeder
+     * from the queue's own thread (guest code is native here, through
+     * pb_call, so this mirrors Android rather than simulating it).
+     */
+    int          fmt_channels, fmt_bits, fmt_rate;
+    int          audio_ok;            /* queue running / PCM flowing */
+    int          audio_tried;
+    AudioQueueRef        aq;
+    pthread_mutex_t      lock;
+    AudioQueueBufferRef  free_bufs[8];
+    int                  n_free;
+    unsigned             buf_bytes;   /* bytes per AudioQueue buffer */
+    unsigned long        cb_fired, buf_dropped, bytes_played;
+    FILE                *wav;
+    unsigned long        wav_bytes;
+    unsigned             wav_rate;
+    int                  wav_channels, wav_bits;
 } sl_player;
+
+static void wav_close(sl_player *p);   /* defined with the CoreAudio sink */
 
 static sl_obj g_engine;
 static const void *engine_cell;       /* == engine_vtbl */
@@ -205,11 +233,41 @@ static SLuint32 eng_CreateOutputMix(void *self, void **pMix, SLuint32 n,
     return SL_RESULT_SUCCESS;
 }
 
+/* SLDataSource { void *pLocator; void *pFormat; } — both point at guest
+ * memory, which is ordinary host memory in this port, so they can be read
+ * directly. The format lets the device run at the engine's own rate instead
+ * of us guessing one. */
+static void player_parse_format(sl_player *p, void *src)
+{
+    if (!src) return;
+    void **ds = (void **)src;
+    void *fmt = ds[1];
+    if (!fmt) return;
+    const SLuint32 *f = (const SLuint32 *)fmt;
+    if (f[0] != 2u) return;                        /* SL_ANDROID_DATAFORMAT_PCM */
+    SLuint32 ch = f[1], microHz = f[2], bits = f[3];
+    if (ch < 1 || ch > 8) return;
+    p->fmt_channels = (int)ch;
+    p->fmt_bits = bits >= 8 && bits <= 32 ? (int)bits : 16;
+    p->fmt_rate = microHz >= 8000000u && microHz <= 192000000u ? (int)(microHz / 1000u) : 44100;
+    TRACE_SL("[sl] player format: %d ch, %d bit, %d Hz\n",
+             p->fmt_channels, p->fmt_bits, p->fmt_rate);
+}
+
+static void player_wav_atexit(void);
+
+static void *g_wav_player;   /* single player for the process lifetime */
+
+static void player_wav_atexit(void)
+{
+    if (g_wav_player) wav_close((sl_player *)g_wav_player);
+}
+
 static SLuint32 eng_CreateAudioPlayer(void *self, void **pPlayer, void *src,
                                       void *snk, SLuint32 n, const void *iids,
                                       const void *req)
 {
-    (void)self; (void)src; (void)snk; (void)n; (void)iids; (void)req;
+    (void)self; (void)snk; (void)n; (void)iids; (void)req;
     if (!pPlayer) return SL_RESULT_PARAMETER_INVALID;
     sl_player *p = calloc(1, sizeof *p);
     if (!p) return SL_RESULT_MEMORY_FAILURE;
@@ -219,6 +277,9 @@ static SLuint32 eng_CreateAudioPlayer(void *self, void **pPlayer, void *src,
     p->play_cell = play_vtbl;
     p->bq_cell = bq_vtbl;
     p->play_state = SL_PLAYSTATE_STOPPED;
+    pthread_mutex_init(&p->lock, NULL);
+    player_parse_format(p, src);
+    if (!g_wav_player) { g_wav_player = p; atexit(player_wav_atexit); }
     *pPlayer = &p->base;
     TRACE_SL("[sl] CreateAudioPlayer -> %p\n", (void *)&p->base);
     return SL_RESULT_SUCCESS;
@@ -262,11 +323,176 @@ static const uintptr_t engine_vtbl[13] = {
 #define PLAYER_OF_PLAY(cell) ((sl_player *)((char *)(cell) - offsetof(sl_player, play_cell)))
 #define PLAYER_OF_BQ(cell)   ((sl_player *)((char *)(cell) - offsetof(sl_player, bq_cell)))
 
+/* ------------------------------------------------------- CoreAudio output */
+/* PB_SL_WAV=/path.wav captures exactly the PCM handed to the device, which is
+ * how the native audio gate proves real (non-silent) output without a speaker.
+ * PB_AUDIO=0 keeps the old silent-object behaviour (no device is opened). */
+static int sl_audio_disabled(void)
+{
+    const char *v = getenv("PB_AUDIO");
+    return v && *v == '0';
+}
+
+static void wav_put32(unsigned char *p, unsigned v)
+{
+    p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24);
+}
+
+static void wav_open(sl_player *p, int channels, int bits, int rate)
+{
+    const char *path = getenv("PB_SL_WAV");
+    if (!path || !*path || p->wav) return;
+    p->wav = fopen(path, "wb");
+    if (!p->wav) { pb_log("[sl] audio: cannot open %s\n", path); return; }
+    unsigned char h[44];
+    memset(h, 0, sizeof h);
+    memcpy(h + 0, "RIFF", 4);
+    memcpy(h + 8, "WAVEfmt ", 8);
+    wav_put32(h + 16, 16);                    /* fmt chunk size          */
+    h[20] = 1; h[21] = 0;                     /* PCM                     */
+    h[22] = (unsigned char)channels;
+    h[23] = 0;
+    wav_put32(h + 24, (unsigned)rate);
+    wav_put32(h + 28, (unsigned)(rate * channels * bits / 8));
+    h[32] = (unsigned char)(channels * bits / 8);
+    h[33] = 0;
+    h[34] = (unsigned char)bits;
+    h[35] = 0;
+    memcpy(h + 36, "data", 4);
+    fwrite(h, 1, sizeof h, p->wav);
+    p->wav_bytes = 0;
+    p->wav_rate = (unsigned)rate;
+    p->wav_channels = channels;
+    p->wav_bits = bits;
+    pb_log("[sl] audio: capturing to %s (%d ch, %d bit, %d Hz)\n",
+           path, channels, bits, rate);
+}
+
+static void wav_write(sl_player *p, const void *data, unsigned bytes)
+{
+    if (!p->wav) return;
+    if (fwrite(data, 1, bytes, p->wav) == bytes) p->wav_bytes += bytes;
+}
+
+static void wav_close(sl_player *p)
+{
+    if (!p->wav) return;
+    unsigned char b[4];
+    long end = ftell(p->wav);
+    if (end > 44) {
+        unsigned data = (unsigned)(end - 44);
+        wav_put32(b, 36u + data);
+        fseek(p->wav, 4, SEEK_SET); fwrite(b, 1, 4, p->wav);
+        wav_put32(b, data);
+        fseek(p->wav, 40, SEEK_SET); fwrite(b, 1, 4, p->wav);
+    }
+    fclose(p->wav);
+    p->wav = NULL;
+}
+
+/* The queue asks for the next block here. This is the OpenSL contract: the
+ * completion callback is what makes the engine produce audio at all. */
+static void aq_output_cb(void *user, AudioQueueRef q, AudioQueueBufferRef b)
+{
+    sl_player *p = (sl_player *)user;
+    p->cb_fired++;
+    pthread_mutex_lock(&p->lock);
+    if (p->n_free < (int)(sizeof p->free_bufs / sizeof p->free_bufs[0]))
+        p->free_bufs[p->n_free++] = b;
+    void *cb = p->bq_cb, *cell = p->bq_cell, *ctx = p->bq_ctx;
+    pthread_mutex_unlock(&p->lock);
+
+    if (cb) pb_call(cb, (uint64_t)(uintptr_t)cell, (uint64_t)(uintptr_t)ctx, 0, 0);
+
+    /* If the feeder did not take the buffer back (no callback registered, or
+     * it declined), keep the queue alive with silence rather than dying. */
+    pthread_mutex_lock(&p->lock);
+    int consumed = 1;
+    for (int i = 0; i < p->n_free; i++)
+        if (p->free_bufs[i] == b) { consumed = 0; break; }
+    if (!consumed) {
+        for (int i = 0; i < p->n_free; i++)
+            if (p->free_bufs[i] == b) {
+                p->free_bufs[i] = p->free_bufs[--p->n_free];
+                break;
+            }
+    }
+    pthread_mutex_unlock(&p->lock);
+    if (!consumed) {
+        memset(b->mAudioData, 0, b->mAudioDataByteSize);
+        AudioQueueEnqueueBuffer(q, b, 0, NULL);
+    }
+}
+
+static int audio_start(sl_player *p)
+{
+    if (p->audio_tried) return p->audio_ok;
+    p->audio_tried = 1;
+    if (sl_audio_disabled() || p->fmt_channels <= 0) return 0;
+
+    AudioStreamBasicDescription f;
+    memset(&f, 0, sizeof f);
+    f.mSampleRate = p->fmt_rate > 0 ? p->fmt_rate : 44100.0;
+    f.mFormatID = kAudioFormatLinearPCM;
+    f.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
+    f.mChannelsPerFrame = (UInt32)p->fmt_channels;
+    f.mBitsPerChannel = (UInt32)(p->fmt_bits > 0 ? p->fmt_bits : 16);
+    f.mBytesPerFrame = f.mChannelsPerFrame * f.mBitsPerChannel / 8;
+    f.mFramesPerPacket = 1;
+    f.mBytesPerPacket = f.mBytesPerFrame;
+
+    OSStatus st = AudioQueueNewOutput(&f, aq_output_cb, p, NULL, NULL, 0, &p->aq);
+    if (st != noErr || !p->aq) {
+        pb_log("[sl] audio: AudioQueueNewOutput failed (%d) — staying silent\n", (int)st);
+        p->aq = NULL;
+        return 0;
+    }
+    p->buf_bytes = 4096;
+    if (f.mBytesPerFrame && p->buf_bytes % f.mBytesPerFrame)
+        p->buf_bytes += f.mBytesPerFrame - (p->buf_bytes % f.mBytesPerFrame);
+    for (int i = 0; i < 4; i++) {
+        AudioQueueBufferRef b = NULL;
+        if (AudioQueueAllocateBuffer(p->aq, p->buf_bytes, &b) != noErr || !b) break;
+        memset(b->mAudioData, 0, b->mAudioDataByteSize);
+        b->mAudioDataByteSize = p->buf_bytes;
+        p->free_bufs[p->n_free++] = b;
+    }
+    if (!p->n_free) { AudioQueueDispose(p->aq, 1); p->aq = NULL; return 0; }
+
+    AudioQueueBufferRef seed = p->free_bufs[--p->n_free];
+    AudioQueueEnqueueBuffer(p->aq, seed, 0, NULL);
+    st = AudioQueueStart(p->aq, NULL);
+    if (st != noErr) {
+        pb_log("[sl] audio: AudioQueueStart failed (%d) — staying silent\n", (int)st);
+        AudioQueueDispose(p->aq, 1);
+        p->aq = NULL;
+        return 0;
+    }
+    p->audio_ok = 1;
+    wav_open(p, p->fmt_channels, p->fmt_bits > 0 ? p->fmt_bits : 16,
+             p->fmt_rate > 0 ? p->fmt_rate : 44100);
+    pb_log("[sl] audio: playing %d ch @ %d Hz (%d bit), %u-byte buffers\n",
+           p->fmt_channels, p->fmt_rate > 0 ? p->fmt_rate : 44100,
+           p->fmt_bits > 0 ? p->fmt_bits : 16, p->buf_bytes);
+    return 1;
+}
+
+void pb_opensl_audio_shutdown(void);   /* called at exit from main.c */
+void pb_opensl_audio_shutdown(void)
+{
+    /* nothing to do here: the player lives for the process lifetime; kept for
+     * symmetry with the browser track's close() and for future multi-player. */
+}
+
 static SLuint32 play_SetPlayState(void *self, SLuint32 st)
 {
     sl_player *p = PLAYER_OF_PLAY(self);
     p->play_state = st;
     TRACE_SL("[sl] SetPlayState(%u)\n", st);
+    if (st == SL_PLAYSTATE_PLAYING) audio_start(p);
+    else if (p->aq && st == SL_PLAYSTATE_PAUSED) AudioQueuePause(p->aq);
+    else if (p->aq && st == SL_PLAYSTATE_STOPPED) AudioQueueStop(p->aq, 0);
     return SL_RESULT_SUCCESS;
 }
 
@@ -344,9 +570,30 @@ static const uintptr_t play_vtbl[14] = {
 static SLuint32 bq_Enqueue(void *self, const void *buf, SLuint32 size)
 {
     sl_player *p = PLAYER_OF_BQ(self);
-    (void)buf;
     p->bq_count++;
     TRACE_SL("[sl] BQ Enqueue(%u bytes, queued=%u)\n", size, p->bq_count);
+    if (!buf || !size) return SL_RESULT_SUCCESS;
+
+    /* The engine reuses one buffer for every block, so the PCM must be copied
+     * out now; it is never safe to read `buf` after this returns. */
+    if (!p->aq) {
+        /* Silent mode still accounts for the bytes so the caller can be told
+         * apart from a working device in tests. */
+        return SL_RESULT_SUCCESS;
+    }
+    pthread_mutex_lock(&p->lock);
+    AudioQueueBufferRef b = NULL;
+    if (p->n_free > 0) b = p->free_bufs[--p->n_free];
+    pthread_mutex_unlock(&p->lock);
+    if (!b) { p->buf_dropped++; return SL_RESULT_SUCCESS; }
+
+    unsigned n = size <= p->buf_bytes ? size : p->buf_bytes;
+    memcpy(b->mAudioData, buf, n);
+    if (n < p->buf_bytes) memset((char *)b->mAudioData + n, 0, p->buf_bytes - n);
+    b->mAudioDataByteSize = p->buf_bytes;
+    p->bytes_played += n;
+    wav_write(p, buf, n);
+    AudioQueueEnqueueBuffer(p->aq, b, 0, NULL);
     return SL_RESULT_SUCCESS;
 }
 

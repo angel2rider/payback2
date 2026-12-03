@@ -10,7 +10,7 @@ SRC_M = src/window.m
 SRC_S = src/gstubs.s
 
 pbnative: $(SRC_C) $(SRC_M) $(SRC_S) src/pb.h src/jni_slots.h src/oracle_holes.h
-	$(CC) $(CFLAGS) $(SRC_C) $(SRC_M) $(SRC_S) -o $@ $(LDFLAGS) -framework Cocoa -framework QuartzCore
+	$(CC) $(CFLAGS) $(SRC_C) $(SRC_M) $(SRC_S) -o $@ $(LDFLAGS) -framework Cocoa -framework QuartzCore -framework AudioToolbox
 
 clean:
 	rm -f pbnative
