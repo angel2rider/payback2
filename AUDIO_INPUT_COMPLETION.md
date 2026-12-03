@@ -35,9 +35,19 @@ Measured in a live browser session (`/tmp/pbtools/audio_signal.mjs`,
 
 Notes that matter for anyone extending this:
 
-- The PCM is silence most of the time, and that is correct: the engine's mixer
-  has no active voices in the static menu. Audible output was proven on the
-  menu jingle (non-zero trace above), not assumed.
+- The transport is proven end to end: cumulative non-zero PCM reached **189,266
+  samples** during the menu route and match entry (live probe
+  `/tmp/pbtools/audio_fire.mjs`), i.e. real audio crosses mixer -> Enqueue ->
+  ring -> worklet.
+- **In-match audio is still silent, and that is an engine-side finding, not a
+  transport bug.** With the match genuinely running (canvas luma rising 26 -> 65,
+  `presents` advancing, steering and fire inputs consumed) 602 further blocks
+  were enqueued and produced **zero** new non-zero samples, on every sample of a
+  30 s window. So the menu/music path mixes audio and the in-match path does
+  not; whatever gates the engine's in-match voices has not been found yet.
+- `audio.rms` is the *last* block's RMS, so it reads 0 whenever the most recent
+  buffer happens to be silent. Use `stats.openSLQueue.pcmNonzeroSamples` and
+  `pcmBlocks` (cumulative) for any "is audio flowing" question.
 - The guest callback runs on its own `threads.createWorker()` instance; the game
   thread holds its instance for the process lifetime, so invoking the callback
   there would queue forever.
