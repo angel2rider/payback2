@@ -62,10 +62,18 @@ Notes that matter for anyone extending this:
   reference, ring overflow/drop accounting, 8-bit handling, pacing with a fake
   clock, and the "N callbacks -> N fresh Enqueues" identity.
 
-**Not done on the native track.** `port/src/opensles_shim.c` is still the silent
-v1 stub (it counts buffers and never fires the callback, so `pbnative` is mute).
-Adding CoreAudio there is the remaining audio work; it is independent of the
-browser track and no acceptance gate depends on it.
+**The native track now has real audio too.** `port/src/opensles_shim.c` opens a
+CoreAudio `AudioQueue` at the format parsed from the engine's own
+`SLDataFormat_PCM` (2 ch / 16 bit / 44100 Hz), copies each block out of the
+engine's reused buffer, and fires the registered completion callback from the
+queue thread through `pb_call` — the same re-entry Android gives the engine.
+Measured: 43.1 callbacks/s against the arithmetic 43.07, peak -20.6 dBFS,
+RMS 349-427, with a real music envelope (silence, then 76 -> 1111 -> decay).
+`PB_AUDIO=0` restores the old silent-object behaviour and `PB_SL_WAV=<path>`
+captures exactly the PCM handed to the device. Gate:
+`port/tests/verify_native_audio.sh`, which fails the old stub and proves itself
+bidirectional. The GL gate still passes with the guest being re-entered from
+the audio thread (400 draws, 0 GL errors).
 
 ## 2. Gamepad — new
 
@@ -180,7 +188,13 @@ change recorded here, and no gate was weakened to work around it.
 
 ## Open work, in priority order
 
-1. Native audio (`port/src/opensles_shim.c` -> CoreAudio): `pbnative` is silent.
+1. In-match audio on the **web track only**. Native proves the engine keeps
+   mixing through a match (continuous RMS 1100-1600 from menu route onward, same
+   assets, same feeder contract, guest also re-entered from an audio thread), so
+   this is a web-track execution problem, not the engine and not the assets. On
+   the web the feeder still fires 43/s, but everything it asks for after the
+   route is silent. Prime suspect: the guest thread that mixes is starved or
+   parked once a match starts.
 2. Real-device validation (Android Chrome on hardware, iOS Safari) — the only
    way to retire the "WebKit unproven" risk above.
 3. Match-load stall: entering a match can block the cooperative guest step for
