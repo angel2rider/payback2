@@ -51,7 +51,11 @@ run_case() {             # $1 = label, $2 = wav path, rest = extra env
 say "case 1: audio enabled (PB_SL_WAV capture)"
 WAV="$WORK/audio.wav"
 mkdir -p "$WORK/data-on" "$WORK/data-off"
-run_case on "$WAV" PB_AUDIO=1 || fail "run with audio enabled did not exit 0"
+# An outer PB_AUDIO=0 forces the negative run through case 1: the assertions
+# below must then fail and this script must exit non-zero, which is the
+# out-of-band proof that they are capable of failing.
+AUDIO_ENV="${PB_AUDIO:-1}"
+run_case on "$WAV" PB_AUDIO="$AUDIO_ENV" || fail "run with audio enabled did not exit 0"
 [ -s "$WAV" ] || fail "no WAV captured — the completion callback never drove the feeder"
 
 MODE=""
@@ -65,6 +69,14 @@ echo "sink mode: $MODE"
 # produce real PCM through the engine's feeder, which the python check proves.
 if [ "$MODE" = timer ]; then
     echo "note: no working CoreAudio device on this host; timer sink pacing the feeder"
+    # The timer sink paces the feeder but nothing reaches an output device, so
+    # it cannot prove real audio. It is only accepted with an explicit opt-in,
+    # and even then the PASS is labelled as feeder-cadence-only.
+    if [ "${PB_ALLOW_TIMER:-0}" != "1" ]; then
+        fail "sink fell back to the timer (no live CoreAudio device): device output is NOT proven.
+       Fix the host's output device and re-run; PB_ALLOW_TIMER=1 checks only the feeder cadence."
+    fi
+    echo "note: PB_ALLOW_TIMER=1 — this run proves feeder cadence/PCM, NOT device output"
 fi
 
 python3 - "$WAV" "$WORK/on.log" <<'PY' || exit 1
@@ -113,6 +125,25 @@ print(f"PASS wav: {got}, {dur:.2f}s, peak {peak} ({20*math.log10(peak/32768):.1f
 print(f"PASS cadence: {cbs:.0f} blocks -> {rate_cbs:.1f} callbacks/s")
 PY
 
+say "case 1b: completion-loop counters (shim summary at exit)"
+SUMMARY=$(grep -E '^\[sl\] audio: enqueues=' "$WORK/on.log" | tail -1)
+[ -n "$SUMMARY" ] || fail "no '[sl] audio: enqueues=' summary — the sink never ran the feeder"
+ENQ=$(sed -n 's/.*enqueues=\([0-9][0-9]*\).*/\1/p' <<<"$SUMMARY")
+CB=$(sed -n 's/.*callbacks=\([0-9][0-9]*\).*/\1/p' <<<"$SUMMARY")
+DROP=$(sed -n 's/.*dropped=\([0-9][0-9]*\).*/\1/p' <<<"$SUMMARY")
+CBR=$(sed -n 's/.*rate=\([0-9.][0-9.]*\)\/s.*/\1/p' <<<"$SUMMARY")
+SPAN=$(grep -oE 'span=[0-9.]+' <<<"$SUMMARY" | head -1 | cut -d= -f2)
+SMODE=$(sed -n 's/.*device=\([a-z]*\).*/\1/p' <<<"$SUMMARY")
+echo "  counters: enqueues=${ENQ:-?} callbacks=${CB:-?} dropped=${DROP:-?} device=${SMODE:-?} span=${SPAN:-?}s rate=${CBR:-?}/s"
+[ "${SMODE:-none}" = "$MODE" ] || fail "sink mode disagrees: log says '$MODE', summary says '${SMODE:-none}'"
+[ "${CB:-0}" -gt 100 ] || fail "only ${CB:-0} completion callbacks in ${SPAN}s — the feeder is not looping"
+[ "${ENQ:-0}" -ge "${CB:-0}" ] && [ "${ENQ:-0}" -le $(( ${CB:-0} + 4 )) ] \
+    || fail "enqueues ($ENQ) should be one per callback (+ initial block), callbacks=$CB"
+[ "${DROP:-1}" -eq 0 ] || fail "$DROP blocks dropped — the sink could not keep up"
+awk -v v="${CBR:-0}" 'BEGIN{exit !(v>=30 && v<=55)}' \
+    || fail "callback cadence ${CBR:-0}/s outside 30..55 (expected ~43 = 23.22 ms buffers)"
+echo "PASS loop: ${CB:-0} callbacks drove ${ENQ:-0} re-enqueues at ${CBR:-0}/s over ${SPAN}s"
+
 say "case 2: render loop survives guest re-entry from the audio thread"
 DRAWS=$(grep -cE '^\[gl\] (DrawArrays|DrawElements)\(' "$WORK/on.log" || true)
 FRAMES=$(grep -cE '^\[egl\] (present|frame|swap)' "$WORK/on.log" || true)
@@ -131,4 +162,8 @@ fi
 grep -q "audio: playing" "$WORK/off.log" && fail "audio disabled but the device still started"
 echo "PASS disabled run produced no playback and no PCM"
 
-printf '\nNATIVE-AUDIO PASS: engine feeder driven at buffer cadence with real PCM (%s sink), gate is bidirectional\n' "$MODE"
+printf '\nNATIVE-AUDIO PASS: %s sink, %s callbacks @ %s/s, %s enqueues, %s draws, gate is bidirectional\n' \
+    "$MODE" "${CB:-?}" "${CBR:-?}" "${ENQ:-?}" "${DRAWS:-?}"
+if [ "$MODE" = timer ]; then
+    printf '  NOTE: PB_ALLOW_TIMER=1 — feeder cadence/PCM proven; no device output on this host.\n'
+fi

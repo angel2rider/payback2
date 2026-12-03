@@ -102,6 +102,7 @@ typedef struct {
     int                  n_free;
     unsigned             buf_bytes;   /* bytes per AudioQueue buffer */
     unsigned long        cb_fired, buf_dropped, bytes_played;
+    double               t_first, t_last;   /* first/last guest Enqueue */
     FILE                *wav;
     unsigned long        wav_bytes;
     unsigned             wav_rate;
@@ -270,9 +271,28 @@ static void player_wav_atexit(void);
 static void *g_wav_player;   /* single player for the process lifetime */
 static void *g_audio_player; /* same object, for orderly sink shutdown */
 
+static double sl_now_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
 static void player_wav_atexit(void)
 {
-    if (g_wav_player) wav_close((sl_player *)g_wav_player);
+    if (!g_wav_player) return;
+    sl_player *p = (sl_player *)g_wav_player;
+    wav_close(p);
+    /* Contract line asserted by port/tests/verify_native_audio.sh: the guest
+     * feeder must have been re-entered once per device completion, at the
+     * buffer cadence (4096 B @ 44100/16/2 = 23.22 ms -> ~43/s). */
+    double span = p->t_last - p->t_first;
+    const char *mode = p->audio_mode == MODE_DEVICE ? "device" :
+                       p->audio_mode == MODE_TIMER  ? "timer"  : "none";
+    pb_log("[sl] audio: enqueues=%lu callbacks=%lu dropped=%lu bytes=%lu "
+           "device=%s span=%.3fs rate=%.2f/s\n",
+           (unsigned long)p->bq_count, p->cb_fired, p->buf_dropped,
+           p->bytes_played, mode, span, span > 0.05 ? (double)p->cb_fired / span : 0.0);
 }
 
 static SLuint32 eng_CreateAudioPlayer(void *self, void **pPlayer, void *src,
@@ -456,14 +476,24 @@ static void *timer_pump_thread(void *arg)
     sl_player *p = (sl_player *)arg;
     unsigned rate = (unsigned)(p->fmt_rate > 0 ? p->fmt_rate : 44100);
     double per_block_us = 1e6 * (double)p_frames_per_block(p) / (double)rate;
+    /* Pace against absolute deadlines: a fixed sleep would add the guest
+     * callback's own cost to every block and drift the feeder slow (measured
+     * 36.9/s instead of 43.07/s).  Deadlines keep the long-run cadence exact,
+     * and a stall is repaid at most one block later so we never burst. */
+    double next_us = sl_now_s() * 1e6;
     while (!p->pump_stop) {
         void *cb = p->bq_cb;
         if (cb) pb_call(cb, (uint64_t)(uintptr_t)p->bq_cell,
                         (uint64_t)(uintptr_t)p->bq_ctx, 0, 0);
         p->cb_fired++;
+        double now_us = sl_now_s() * 1e6;
+        if (next_us < now_us - per_block_us) next_us = now_us;
+        double wait_us = next_us + per_block_us - now_us;
+        next_us += per_block_us;
+        if (wait_us <= 0.0) continue;
         struct timespec ts;
-        ts.tv_sec = (time_t)(per_block_us / 1e6);
-        ts.tv_nsec = (long)((per_block_us - (double)ts.tv_sec * 1e6) * 1000.0);
+        ts.tv_sec = (time_t)(wait_us / 1e6);
+        ts.tv_nsec = (long)((wait_us - (double)ts.tv_sec * 1e6) * 1000.0);
         nanosleep(&ts, NULL);
     }
     return NULL;
@@ -701,6 +731,8 @@ static SLuint32 bq_Enqueue(void *self, const void *buf, SLuint32 size)
 {
     sl_player *p = PLAYER_OF_BQ(self);
     p->bq_count++;
+    p->t_last = sl_now_s();
+    if (p->bq_count == 1) p->t_first = p->t_last;
     TRACE_SL("[sl] BQ Enqueue(%u bytes, queued=%u)\n", size, p->bq_count);
     if (!buf || !size) return SL_RESULT_SUCCESS;
 
