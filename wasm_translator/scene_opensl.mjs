@@ -200,6 +200,7 @@ function iidKey(name) {
 export function installSceneOpenSL({
   engine, alloc, free, register, bindTarget, interfaceIds,
   gotSlots, onEvent, onPcm, readGuest, maxBlockBytes = 1 << 20, trace = false,
+  scheduleAfter = (ms, fn) => setTimeout(fn, ms),
 } = {}) {
   if (!engine || typeof engine.mem_write !== "function" ||
       typeof engine.mem_read !== "function" ||
@@ -716,6 +717,8 @@ export function installSceneOpenSL({
     return block;
   }
 
+  const reuseAuthority = new Map(); // buffer address -> last sequence that enqueued it
+
   function bq_Enqueue(e) {
     const a = argsOf(e);
     const p = playerFromCell(a[0]);
@@ -737,6 +740,37 @@ export function installSceneOpenSL({
     event("Enqueue", { bytes: String(a[2]),
       nonzero: block ? Number(stats.pcmLastNonzeroRatio.toFixed(6)) : null,
       rms: block ? Number(stats.pcmLastRms.toFixed(6)) : null });
+    // Does the guest fill this buffer AFTER enqueueing it?  We capture at Enqueue,
+    // so a producer that mixes during the completion callback would look exactly
+    // like silence: every block we ever measure reads zero while the game is
+    // happily making sound.  Re-reading the same address shortly afterwards
+    // separates "the mixer produces nothing" from "I measured the wrong moment",
+    // and those two have completely different fixes.
+    // Opt-in only (?traceSL=1): one timer per block at 43 blocks/s is real
+    // overhead, and this instrument exists to answer a question, not to run in
+    // every session.
+    if (block && trace) {
+      const addr = a[1], bytes = a[2], seq = stats.enqueues;
+      // Reuse guard: OpenSL buffers cycle every ~23 ms, so by the time the late
+      // read happens the guest may already have refilled this address with the
+      // NEXT block.  Counting that as "data appeared after enqueue" is exactly the
+      // false positive that would send me rewriting a capture path that is
+      // actually correct - so only sample when no later enqueue touched the
+      // address, and keep the discarded samples visible rather than dropping them.
+      reuseAuthority.set(String(addr), seq);
+      scheduleAfter(200, () => {
+        if (reuseAuthority.get(String(addr)) !== seq) { stats.pcmLateReused = (stats.pcmLateReused || 0) + 1; return; }
+        let late = null;
+        try { late = captureBlock(addr, bytes); } catch { /* buffer gone */ }
+        if (!late || !late.length) return;
+        let count = 0;
+        for (let i = 0; i + 1 < late.length; i += 2) if (late[i] || late[i + 1]) count++;
+        stats.pcmLateSamples = count;
+        stats.pcmLateNonzero = count;
+        stats.pcmLateStable = (stats.pcmLateStable || 0) + 1;
+        if (count > 0) stats.pcmLateStableHits = (stats.pcmLateStableHits || 0) + 1;
+      });
+    }
     return SL_RESULT.SUCCESS; // the completion callback is runtime.pumpAudio()'s job
   }
   function bq_Clear(e) {

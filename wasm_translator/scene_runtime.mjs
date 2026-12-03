@@ -741,11 +741,22 @@ export async function createSceneRuntime(opts = {}) {
     register("AAsset_getRemainingLength", (e) => BigInt(vfs.remaining(num(e.reg_read_i64(0)))));
     // Counted at the guest boundary: `n` is what the guest was told it got, so
     // the totals describe the engine's view of its assets, not our copy path.
+    // Bytes read per file, not just in aggregate.  A serializer that stalls shows
+    // up here as a file stuck short of its length, which no aggregate counter can
+    // tell apart from a file that was simply never opened.
+    const noteReadPath = (handle, n) => {
+      if (!(n > 0)) return;
+      const path = vfs.handles?.get?.(handle)?.path;
+      if (!path) return;
+      if (!stats.assetReadByPath) stats.assetReadByPath = Object.create(null);
+      stats.assetReadByPath[path] = (stats.assetReadByPath[path] || 0) + n;
+    };
     const countedRead = (e) => {
-      const n = vfs.readToWasm(adapter.engine, num(e.reg_read_i64(0)),
+      const handle = num(e.reg_read_i64(0));
+      const n = vfs.readToWasm(adapter.engine, handle,
         num(e.reg_read_i64(1)), num(e.reg_read_i64(2)));
       stats.assetReadCalls++;
-      if (n > 0) stats.assetReadBytes += n;
+      if (n > 0) { stats.assetReadBytes += n; noteReadPath(handle, n); }
       return BigInt(n);
     };
     register("AAsset_read", countedRead);

@@ -118,6 +118,29 @@ Notes that matter for anyone extending this:
   link register rather than preserving the return address. Naming the caller needs
   the translator's own call tracking; `pcOf()` reports the *current* thread's PC,
   which at Enqueue time is the pumping thread, not the mixer.
+- **The capture path is correct - cleared, with a false positive caught first.**
+  A first attempt suggested the guest fills buffers *after* enqueueing
+  (`pcmLateNonzeroHits=35`, same address re-read 200 ms later): which would have
+  meant the mixer was fine and only my sample moment was wrong. It was wrong -
+  OpenSL buffers cycle every ~23 ms, so the late read was seeing the *next* block
+  at the same heap address. Adding a reuse guard (only sample when no later
+  enqueue touched the address, discarding the rest visibly as
+  `pcmLateReused`) gives **stableHits=0 over 6 stable samples with 1,133 discarded
+  as reused** (`/tmp/pbtools/p32_late.mjs`). The guest does not fill after enqueue.
+  The buffers handed to us really are zeros, and the capture point is not the bug.
+- **The voices are live and their sample data is in memory - the mix/output step
+  is what fails.** Dumping the mixer bank `0x1425c48` in-match
+  (`/tmp/pbtools/p33_voice.mjs`): entries are non-null (`0x14058b0`, `0x1405930`,
+  `0x14059b0`), they **change between +4 s and +16 s** (`0x1405930`->`0x1407a70`),
+  so the music sequencer is running and rotating voices rather than parked, and the
+  voice structs point at heap (`0x3bdf4bc`, `0x3bfb5fb`, `0x3b5dc27`) whose first
+  2 KiB is **2033 of 2048 bytes nonzero**. Sample data present, voices rotating,
+  mixer called 43x/s, output all zeros: the defect is in the mixing arithmetic or
+  its output pointer, not in data availability, threading, clocks or I/O.
+- Disassembling `0x130a54` for 260 instructions shows buffer-queue plumbing
+  (`mov w10,#0xbe`, `mov w9,#0x400`, `mov w9,#0xffff` - sizes and format masks) and
+  **no vector mixing kernel** in that range, so the actual mix runs in the guest's
+  audio thread elsewhere. That is where the next read goes.
 - `audio.rms` is the *last* block's RMS, so it reads 0 whenever the most recent
   buffer happens to be silent. Use `stats.openSLQueue.pcmNonzeroSamples` and
   `pcmBlocks` (cumulative) for any "is audio flowing" question.
