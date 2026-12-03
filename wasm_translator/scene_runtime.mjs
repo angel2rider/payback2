@@ -1305,6 +1305,10 @@ export async function createSceneRuntime(opts = {}) {
         // ?traceSL=1 counts every OpenSL vtable entry so the in-match call mix
         // can be compared against the native track's PB_TRACE_SL log.
         trace: /[?&]traceSL=1(&|$)/.test(globalThis.location?.search || ""),
+        // ?poison=1 enables the buffer-poison probe, which WRITES into guest
+        // memory.  Deliberately separate from traceSL so a counting-only run can
+        // never mutate guest state.
+        poison: /[?&]poison=1(&|$)/.test(globalThis.location?.search || ""),
         // Every Enqueue's bytes are copied out of guest memory and land in the
         // sink's ring buffer before the guest can reuse the static block.
         // With ?audio=0 there is no consumer, so the model keeps its historical

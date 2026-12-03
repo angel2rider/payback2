@@ -200,7 +200,7 @@ function iidKey(name) {
 export function installSceneOpenSL({
   engine, alloc, free, register, bindTarget, interfaceIds,
   gotSlots, onEvent, onPcm, readGuest, maxBlockBytes = 1 << 20, trace = false,
-  scheduleAfter = (ms, fn) => setTimeout(fn, ms),
+  scheduleAfter = (ms, fn) => setTimeout(fn, ms), poison = false,
 } = {}) {
   if (!engine || typeof engine.mem_write !== "function" ||
       typeof engine.mem_read !== "function" ||
@@ -718,6 +718,12 @@ export function installSceneOpenSL({
   }
 
   const reuseAuthority = new Map(); // buffer address -> last sequence that enqueued it
+  // Buffers this probe has written 0xAA into.  A poisoned buffer that the guest
+  // never rewrites gets enqueued later with the pattern still in it, and counting
+  // that as audio would be the instrument inventing the very signal it is meant to
+  // measure - so poisoned addresses are excluded from every audio statistic until
+  // the guest rewrites them.
+  const poisonedSet = new Set();
 
   function bq_Enqueue(e) {
     const a = argsOf(e);
@@ -725,7 +731,9 @@ export function installSceneOpenSL({
     if (p) { p.bqCount++; put32(p.addr + 0x24, p.bqCount); }
     stats.enqueues++;
     // a[1] = buffer address, a[2] = size in bytes (verified at img+0xeb730).
-    const block = captureBlock(a[1], a[2]);
+    const contaminated = poisonedSet.delete(String(a[1]));
+    if (contaminated) stats.pcmSkippedPoison = (stats.pcmSkippedPoison || 0) + 1;
+    const block = contaminated ? null : captureBlock(a[1], a[2]);
     // Who is enqueuing?  x30 at entry is the guest return address, so this names
     // the exact mixer call site that drives playback.  Native plays music and web
     // does not despite an identical OpenSL call mix, so the remaining candidate is
@@ -746,6 +754,37 @@ export function installSceneOpenSL({
     // happily making sound.  Re-reading the same address shortly afterwards
     // separates "the mixer produces nothing" from "I measured the wrong moment",
     // and those two have completely different fixes.
+    // Poison probe (?traceSL=1): after enqueueing, overwrite the buffer with 0xAA
+    // and see whether the guest ever writes it back. Zeros at Enqueue are
+    // ambiguous - the guest may be mixing silence, or may never touch this memory
+    // at all - and those two need different fixes. If the pattern survives, the
+    // producer is writing somewhere else (or not running); if it is gone, the guest
+    // really is mixing zeros into the very buffer it hands us.
+    // Needs its own flag, not just ?traceSL=1: this writes into guest memory, so it
+    // must never be reachable by a run that only meant to count call sites.
+    if (block && poison && a[2] && (stats.enqueues % 43) === 0) {
+      const paddr = Number(a[1]), plen = Math.min(Number(a[2]), 8192);
+      scheduleAfter(100, () => {
+        try {
+          const fill = new Uint8Array(plen).fill(0xaa);
+          engine.mem_write(paddr, fill);
+          poisonedSet.add(String(paddr));
+          stats.poisonFills = (stats.poisonFills || 0) + 1;
+          scheduleAfter(200, () => {
+            try {
+              const back = engine.mem_read(paddr, plen);
+              let kept = 0;
+              for (let i = 0; i < back.length; i++) if (back[i] === 0xaa) kept++;
+              stats.poisonLastKept = kept;
+              stats.poisonLastLen = plen;
+              stats.poisonTotal = (stats.poisonTotal || 0) + 1;
+              if (kept === plen) stats.poisonUntouched = (stats.poisonUntouched || 0) + 1;
+              else if (kept === 0) stats.poisonFullyOverwritten = (stats.poisonFullyOverwritten || 0) + 1;
+            } catch { /* buffer unmapped */ }
+          });
+        } catch { /* buffer unmapped */ }
+      });
+    }
     // Opt-in only (?traceSL=1): one timer per block at 43 blocks/s is real
     // overhead, and this instrument exists to answer a question, not to run in
     // every session.

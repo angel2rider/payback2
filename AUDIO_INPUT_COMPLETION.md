@@ -200,6 +200,39 @@ Notes that matter for anyone extending this:
   whether the engine ever calls the mixer with armed voices - cannot be answered
   from existing telemetry: there is no sound-id counter and no per-PC/argument hook
   in the runtime. **The next step is building that hook**, not another hypothesis.
+- **Music never arrives at any timescale: 180 s in-match, `nz` frozen at 121,772
+  while blocks climb to 8,270** (`/tmp/pbtools/p36_longmatch.mjs`). So the silence is
+  not a slow start that a longer window would catch - my earlier 26-30 s windows were
+  not too short in wall time.
+- **No PC hook is possible without rebuilding, which is forbidden.** The translator
+  does have a `--trace-pc` mode writing the current PC to a static at `0x06030000`
+  (`scene_runtime.mjs:48`), but reading that address in the pinned build yields `0`
+  with 6.2 M samples and 1 distinct value in both menu and match - the pinned
+  `scene.wasm` was built without it. With `scene.wasm` pinned, per-PC and
+  per-argument tracing is off the table; the existing telemetry is the ceiling.
+- **The producer is not idle and not absent - it writes zeros on purpose.** A
+  poison probe (`?poison=1`, writes `0xAA` into a sampled buffer 100 ms after
+  enqueue, re-reads at 300 ms) answers the last ambiguity: the guest **does** write
+  every buffer it enqueues. With contamination excluded (see below):
+  `untouched=0`, `overwritten=26` of 27 fills, `nz` still frozen at 132,012
+  (`/tmp/pbtools/p37_poison.mjs`). Combined with the reuse-guarded result that the
+  buffer is still zero at +200 ms, the guest is actively filling the buffer with
+  zeros. Not "never writes", not "writes elsewhere": it mixes silence.
+- **I contaminated my own measurement first, and that is worth recording.** The
+  first poison run showed `nz` *growing* (147,190 -> 159,158) and I nearly read it as
+  music appearing. It was the instrument: a buffer filled with `0xAA` that the guest
+  never rewrote gets enqueued with the pattern intact and counted as nonzero audio -
+  the probe inventing the exact signal it was built to detect. Fixed structurally
+  rather than by interpretation: poisoned addresses are exempted from every audio
+  statistic until the guest rewrites them, and the probe only fires on 1 block in 43
+  so 42/43 of the stream stays measurable. It also needs its own flag, separate from
+  `?traceSL=1`, because it writes into guest memory and must never be reachable by a
+  run that only meant to count call sites.
+- **State of item 1.** WebAudio output is real and instrumented (menu music and the
+  level-start audio play through the sink; `Enqueue` 43/s; sink never silent-stubbed).
+  What remains is that in-match music is silent because the guest mixes zeros
+  deterministically - a guest-side engine defect, localized but not yet explained,
+  and not fixable with the tracing this pinned build allows.
 - `audio.rms` is the *last* block's RMS, so it reads 0 whenever the most recent
   buffer happens to be silent. Use `stats.openSLQueue.pcmNonzeroSamples` and
   `pcmBlocks` (cumulative) for any "is audio flowing" question.
