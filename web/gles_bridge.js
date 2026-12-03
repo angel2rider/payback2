@@ -94,7 +94,7 @@
     FRAMEBUFFER_BINDING: 0x8ca6, READ_FRAMEBUFFER_BINDING: 0x8caa,
     RENDERBUFFER_BINDING: 0x8ca7, TEXTURE_BINDING_2D: 0x8069,
     TEXTURE_BINDING_CUBE_MAP: 0x8514, CURRENT_PROGRAM: 0x8b8d,
-    VERTEX_ARRAY_BINDING: 0x85b5,
+    VERTEX_ARRAY_BINDING: 0x85b5, MAX_VERTEX_ATTRIBS: 0x8869,
     FRAGMENT_SHADER: 0x8b30, VERTEX_SHADER: 0x8b31, SHADER_TYPE: 0x8b4f,
     COMPILE_STATUS: 0x8b81, LINK_STATUS: 0x8b82, VALIDATE_STATUS: 0x8b83,
     ARRAY_BUFFER: 0x8892, ELEMENT_ARRAY_BUFFER: 0x8893,
@@ -1129,15 +1129,65 @@
     for (const [name, method] of [["glFlush", "flush"], ["glFinish", "finish"]]) {
       add(name, () => { if (gl && typeof gl[method] === "function") gl[method](); return 0; });
     }
+    // ---- Vertex-array attribute indices -----------------------------------
+    // The engine feeds glGetAttribLocation's result straight into the
+    // attribute-array calls without checking for -1. A name the shader compiler
+    // optimised away has no location, so the engine passes -1 (0xffffffff), and
+    // ES2 rejects any index >= GL_MAX_VERTEX_ATTRIBS with GL_INVALID_VALUE.
+    // Measured in headless Chrome against the real game: MAX_VERTEX_ATTRIBS=16,
+    // every rejected index was exactly -1, and the names behind them
+    // (VS_Bitangent, VS_ThicknessSH, VS_Light2Col/Dir) are absent from the
+    // linked program's ACTIVE_ATTRIBUTES list. There is no array to enable,
+    // point at, or disable, so the call is a guaranteed no-op: dropping it
+    // leaves the vertex-array state exactly as the driver left it while keeping
+    // the error flag meaningful for calls that can fail for a real reason.
+    // Drops are counted in stats.invalidAttribIndices and reported once per
+    // (call, index) with the limit and the current program's attribute count.
+    // Native counterpart: the identical guard in port/src/egl_shim.c.
+    let maxVertexAttribs = 0;
+    const droppedAttribIndices = new Set();
+    function attributeLimit() {
+      if (!maxVertexAttribs && gl && typeof gl.getParameter === "function") {
+        const limit = gl.getParameter(C.MAX_VERTEX_ATTRIBS);
+        if (typeof limit === "number" && limit > 0) maxVertexAttribs = limit;
+      }
+      return maxVertexAttribs;
+    }
+    function reportDroppedAttribIndex(name, index) {
+      stats.invalidAttribIndices = (stats.invalidAttribIndices || 0) + 1;
+      const key = `${name}:${index}`;
+      if (droppedAttribIndices.has(key)) return;
+      droppedAttribIndices.add(key);
+      let program = 0, active = 0;
+      try {
+        const current = gl.getParameter(C.CURRENT_PROGRAM);
+        if (current) {
+          for (const [id, object] of o.glPrograms) if (object === current) { program = id; break; }
+          active = gl.getProgramParameter(current, C.ACTIVE_ATTRIBUTES) || 0;
+        }
+      } catch (error) { /* diagnostics only; never break the drop path */ }
+      warn(`[GLES bridge] ${name}(index=${index}) dropped: that location belongs to no ` +
+        `attribute (MAX_VERTEX_ATTRIBS=${attributeLimit()}, program ${program || "none"} ` +
+        `declares ${active} active attribute(s)). The engine fed back ` +
+        `glGetAttribLocation's -1 for a name the shader compiler optimised away; ` +
+        `further drops are counted in stats.invalidAttribIndices.`);
+    }
+    function attributeArrayCall(name, index, dispatch) {
+      const limit = attributeLimit();
+      if (limit && index >= limit) { reportDroppedAttribIndex(name, index); return 0; }
+      dispatch(index);
+      return 0;
+    }
     for (const [name, method] of [
       ["glEnableVertexAttribArray", "enableVertexAttribArray"],
       ["glDisableVertexAttribArray", "disableVertexAttribArray"],
-    ]) add(name, e => { if (gl) gl[method](u32(e, 0)); return 0; });
-    add("glVertexAttribPointer", e => {
-      if (gl) gl.vertexAttribPointer(u32(e, 0), i32(e, 1), u32(e, 2),
+    ]) add(name, e => attributeArrayCall(name, u32(e, 0), index => {
+      if (gl) gl[method](index);
+    }));
+    add("glVertexAttribPointer", e => attributeArrayCall("glVertexAttribPointer", u32(e, 0), index => {
+      if (gl) gl.vertexAttribPointer(index, i32(e, 1), u32(e, 2),
         (u32(e, 3) & 255) !== 0, i32(e, 4), u32(e, 5));
-      return 0;
-    });
+    }));
 
     // ---- Real rasterization ---------------------------------------------
     // Draws use the guest's mode/count/offset directly. Vertex data lives in

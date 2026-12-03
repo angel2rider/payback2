@@ -23,6 +23,7 @@ const G = {
   PACK_BUFFER: 0x88eb, UNPACK_BUFFER: 0x88ec,
   PACK_BINDING: 0x88ed, UNPACK_BINDING: 0x88ef,
   COMPRESSED: 0x86a3, ETC1: 0x8d64, ETC2: 0x9274, TEX2D: 0x0de1,
+  MAX_ATTRIBS: 0x8869, CURRENT_PROGRAM: 0x8b8d, ACTIVE_ATTRIBUTES: 0x8b89,
   INVALID_ENUM: 0x0500, INVALID_VALUE: 0x0501,
   INVALID_OPERATION: 0x0502, OUT_OF_MEMORY: 0x0505,
 };
@@ -56,6 +57,8 @@ function fixture(config = {}) {
     [G.PACK, 4], [G.UNPACK, 4], [G.PACK_ROW, 0], [G.PACK_ROWS, 0],
     [G.PACK_PIXELS, 0], [G.UNPACK_ROW, 0], [G.UNPACK_ROWS, 0], [G.UNPACK_PIXELS, 0],
     [G.PACK_BINDING, null], [G.UNPACK_BINDING, null],
+    [G.MAX_ATTRIBS, config.maxAttribs === undefined ? 16 : config.maxAttribs],
+    [G.CURRENT_PROGRAM, null],
   ]);
   if (config.parameters) for (const [pname, value] of config.parameters) parameters.set(pname, value);
   function record(method, args) {
@@ -289,6 +292,52 @@ test("location -1 and zero counts are no-ops; invalid locations/counts report GL
   f.invoke("glUniform1f", { x: [999], s: [1] });
   assert.equal(f.invoke("glGetError"), G.INVALID_OPERATION);
   assert.equal(f.invoke("glGetError"), 0);
+});
+// Measured in headless Chrome against the real game: MAX_VERTEX_ATTRIBS is 16
+// and the engine feeds glGetAttribLocation's result straight into the
+// attribute-array calls without checking it. A name the shader compiler
+// optimised away has no location, so the value is -1 (0xffffffff) and WebGL
+// rejects it with INVALID_VALUE -- every frame, in three separate calls, until
+// the context refuses to report errors at all. No attribute exists to enable,
+// point at, or disable, so dropping the call leaves driver state exactly as a
+// failing call would, without poisoning the error flag.
+test("out-of-range vertex-attribute indices are dropped, counted and reported once", () => {
+  const program = { program: 7 };
+  const f = fixture({ maps: { glPrograms: [[7, program]] }, parameters: [[G.CURRENT_PROGRAM, program]] });
+  for (const name of ["glEnableVertexAttribArray", "glDisableVertexAttribArray"]) {
+    const method = name.replace("gl", "");
+    f.invoke(name, { x: [-1] });               // glGetAttribLocation absent name
+    f.invoke(name, { x: [0xffffffff] });       // same value, unsigned spelling
+    f.invoke(name, { x: [16] });               // >= MAX_VERTEX_ATTRIBS
+    assert.equal(f.only(method).length, 0, `${name} must not reach WebGL with an impossible index`);
+  }
+  f.invoke("glVertexAttribPointer", { x: [-1, 4, G.FLOAT, 1, 40, 0x2000] });
+  assert.equal(f.only("vertexAttribPointer").length, 0);
+  assert.equal(f.invoke("glGetError"), 0, "a dropped no-op must not fabricate a GL error");
+  assert.equal(f.bridge.stats.invalidAttribIndices, 7, "every drop is counted");
+  // Reported once per (call, index) -- never per frame.
+  assert.equal(f.warnings.filter(w => /dropped: that location belongs to no attribute/.test(w)).length, 5);
+  assert.ok(f.warnings.some(w => /MAX_VERTEX_ATTRIBS=16/.test(w) && /program 7/.test(w)),
+    "the report names the limit and the bound program");
+
+  // Legal generic attribute locations still reach WebGL untouched.
+  f.invoke("glEnableVertexAttribArray", { x: [3] });
+  f.invoke("glDisableVertexAttribArray", { x: [15] });
+  f.invoke("glVertexAttribPointer", { x: [3, 4, G.FLOAT, 1, 40, 0x2000] });
+  assert.deepEqual(f.last("enableVertexAttribArray"), [3]);
+  assert.deepEqual(f.last("disableVertexAttribArray"), [15]);
+  assert.deepEqual(f.last("vertexAttribPointer"), [3, 4, G.FLOAT, true, 40, 0x2000]);
+  assert.equal(f.bridge.stats.invalidAttribIndices, 7, "legal calls do not bump the counter");
+});
+test("without a readable MAX_VERTEX_ATTRIBS the bridge forwards indices unchanged", () => {
+  // No GL context: nothing to call, nothing to guard, and no invented limit.
+  const headless = fixture({ noGl: true });
+  headless.invoke("glEnableVertexAttribArray", { x: [-1] });
+  assert.equal(headless.bridge.stats.invalidAttribIndices, undefined);
+  // A context that cannot report the limit keeps the pre-existing pass-through.
+  const f = fixture({ maxAttribs: 0 });
+  f.invoke("glEnableVertexAttribArray", { x: [-1] });
+  assert.deepEqual(f.last("enableVertexAttribArray"), [0xffffffff]);
 });
 test("matrix vectors use full count, and reject GLES-invalid transpose", () => {
   const f = fixture({ maps: { glUniformLocs: [[1, {}]] } });

@@ -83,6 +83,7 @@ static void *G_glGetIntegerv, *G_glBindFramebuffer;
 /* ------------------------------------------- draw accounting + wrappers */
 static unsigned long G_n_draws, G_n_elems, G_n_clears;
 static unsigned long G_n_vaptr, G_n_bufdata, G_n_bufsub, G_n_gul, G_n_um4;
+static unsigned long G_n_vaptr_missing;   /* glVertexAttribPointer(-1) dropped */
 static int G_last_draw_fbo = -1;
 static int G_frame_fbo = -1;   /* last non-zero draw target this frame */
 static void (*r_DrawArrays)(unsigned, int, int);
@@ -286,8 +287,83 @@ static void w_glVertexAttribPointer(unsigned idx, int size, unsigned type, unsig
         fprintf(stderr, "[gl] VertexAttribPointer idx=%u size=%d type=%#x norm=%d stride=%d ptr=%p\n", idx, size, type, norm, stride, ptr);
         fflush(stderr);
     }
+#ifndef PB_NO_ATTRIB_GUARD
+    if (idx == 0xffffffffu) {
+        /* Same -1 feedback as the enable/disable path: no such attribute exists,
+         * and ES2 rejects the pointer call.  Nothing to bind, so drop it. */
+        G_n_vaptr_missing++;
+        return;
+    }
+#endif
     if (r_VertAttribPtr) r_VertAttribPtr(idx, size, type, norm, stride, ptr);
     gl_ck("VertexAttribPointer", idx, size, stride);
+}
+/* Attribute-array enable/disable are the only ES2 calls that reject an index
+ * outright (GL_INVALID_VALUE when index >= GL_MAX_VERTEX_ATTRIBS).  The generic
+ * registration path installs ANGLE's own pointer for them, so their error was
+ * only ever observed by the *next* gl_ck() wrapper and reported against the
+ * wrong call.  These wrappers drain any stale error first, perform the real
+ * call, and attribute exactly what follows -- including the index, the ES2
+ * limit and the current program's active attribute count, which is what tells
+ * "engine asks for a real attribute" apart from "engine feeds back -1 from
+ * glGetAttribLocation for a name the compiler optimised away". */
+static void (*r_EnableAttr)(unsigned);
+static void (*r_DisableAttr)(unsigned);
+static void (*r_GetProgramivFn)(unsigned, unsigned, int *);
+static unsigned long G_attrib_idx_errs, G_attrib_idx_calls, G_attrib_idx_missing;
+static int attrib_limit(void)
+{
+    int n = 0;
+    if (G_glGetIntegerv) ((void (*)(unsigned, int *))G_glGetIntegerv)(0x8869 /*GL_MAX_VERTEX_ATTRIBS*/, &n);
+    return n > 0 ? n : 16;
+}
+static int program_active_attribs(int prog)
+{
+    int n = 0;
+    if (prog > 0 && r_GetProgramivFn)
+        r_GetProgramivFn((unsigned)prog, 0x8B89 /*GL_ACTIVE_ATTRIBUTES*/, &n);
+    return n;
+}
+static void attrib_index_call(const char *what, void (*fn)(unsigned), unsigned idx)
+{
+    if (!fn) return;
+    /* The engine feeds the raw result of glGetAttribLocation straight into the
+     * attribute-array calls, with no check for -1.  A name the shader compiler
+     * optimised away yields location -1 -> 0xffffffff here, and ES2 rejects
+     * that index outright.  There is no attribute to enable or disable, so the
+     * intended action is a no-op; dropping the call leaves driver state exactly
+     * as it was (no index becomes enabled) and stops polluting the error state
+     * that later wrappers used to mis-attribute to unrelated calls. */
+#ifndef PB_NO_ATTRIB_GUARD
+    if (idx == 0xffffffffu) {
+        G_attrib_idx_calls++;
+        if (G_attrib_idx_missing++ < 3)
+            fprintf(stderr, "[gl] %s(-1) ignored: attribute name was optimised away "
+                            "(prog=%d active=%d)\n", what, cur_program(),
+                    program_active_attribs(cur_program()));
+        return;
+    }
+#endif
+    cur_gl_error();                       /* drop accumulated, unattributed errors */
+    fn(idx);
+    unsigned e = cur_gl_error();
+    G_attrib_idx_calls++;
+    if (!e) return;
+    G_attrib_idx_errs++;
+    if (G_attrib_idx_errs > 20) return;
+    char tb[32];
+    fprintf(stderr, "[gl] ATTRIB-ERR %s(idx=%u) -> %#x %s limit=%d prog=%d active=%d\n",
+            what, idx, e, tidtag(tb, sizeof tb), attrib_limit(), cur_program(),
+            program_active_attribs(cur_program()));
+    fflush(stderr);
+}
+static void w_glEnableVertexAttribArray(unsigned idx)
+{
+    attrib_index_call("EnableVertexAttribArray", r_EnableAttr, idx);
+}
+static void w_glDisableVertexAttribArray(unsigned idx)
+{
+    attrib_index_call("DisableVertexAttribArray", r_DisableAttr, idx);
 }
 
 static void (*r_UseProgram)(unsigned);
@@ -2053,6 +2129,13 @@ void pb_shim_install_egl(void)
     r_BindBuffer       = dlsym(G_gles, "glBindBuffer");
     r_GetVertAttribiv  = dlsym(G_gles, "glGetVertexAttribiv");
     if (r_BindBuffer)       pb_shim_register("glBindBuffer", (void *)w_glBindBuffer, false);
+    /* Precise attribution for the only ES2 calls that reject a vertex-array
+       index: must be registered before the generic gl_names loop claims them. */
+    r_EnableAttr       = dlsym(G_gles, "glEnableVertexAttribArray");
+    r_DisableAttr      = dlsym(G_gles, "glDisableVertexAttribArray");
+    r_GetProgramivFn   = dlsym(G_gles, "glGetProgramiv");
+    if (r_EnableAttr)       pb_shim_register("glEnableVertexAttribArray", (void *)w_glEnableVertexAttribArray, false);
+    if (r_DisableAttr)      pb_shim_register("glDisableVertexAttribArray", (void *)w_glDisableVertexAttribArray, false);
     r_CreateProgram = dlsym(G_gles, "glCreateProgram");
     if (r_CreateProgram)    pb_shim_register("glCreateProgram", (void *)w_glCreateProgram, false);
     if (r_LinkProgram)      pb_shim_register("glLinkProgram", (void *)w_glLinkProgram, false);

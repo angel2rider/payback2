@@ -1,7 +1,8 @@
 # Payback 2 native port — build
 CC      = clang
 CFLAGS  = -O1 -g -Wall -Wextra -Wno-unused-parameter -Wno-unused-function \
-          -fno-stack-protector -arch arm64 -mmacosx-version-min=13.0
+          -fno-stack-protector -arch arm64 -mmacosx-version-min=13.0 \
+          $(CFLAGS_EXTRA)
 LDFLAGS = -arch arm64 -Wl,-no_fixup_chains
 
 SRC_C = src/main.c src/elf_load.c src/shims.c src/gvarargs.c src/stdio.c src/jni_env.c src/pthread_shim.c src/android_shim.c src/egl_shim.c src/opensles_shim.c
