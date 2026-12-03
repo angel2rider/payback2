@@ -23,6 +23,43 @@
  * negative-only: they reject a blank frame or the old stand-in triangle but
  * never alone declare the real menu playable. Pass --accept-visual only after
  * a human has inspected the captured PNGs against the references.
+ *
+ * hudAnchors: what it proves and what it does not
+ * ----------------------------------------------
+ * PROVES: the engine has composited its fixed HUD plate -- the bright disc hard
+ * against the top-left corner, centre (6.5, 6.0) of the 256x144 sample, core
+ * luma 174-186 against a 49-52 surround, 17-19 of 24 angles lit -- over a
+ * rendered frame. Measured true on all eighteen live samples (ten web frames,
+ * eight mobile-profile captures) and false on boot/welcome frames, a black
+ * frame, every flat fill, the main menu and the campaign/mission lists.
+ *
+ * DOES NOT PROVE: that the player is being driven, and that a minimap is
+ * updating. This build has no rotating minimap ring at the sampled geometry --
+ * the replaced (19.4, 19.5) r=14.6 probe measured scenery, scoring 1/24 on live
+ * frames while a fully drawn menu scored 6/24 -- and the plate is near
+ * identical across eight seconds of captured play, including a W-key drive,
+ * while the surrounding scene changed by a mean channel difference of 25-56:
+ * the plate itself never deviated by more than 7 per channel. It is persistent
+ * UI chrome and does not track the camera.
+ *
+ * Known limitation, measured not assumed: this build draws its menus OVER the
+ * live world, so the plate is also composited on menu screens. Centre-text
+ * density removes the main menu (2.47-2.54% versus 0.64-1.58% live) and the
+ * campaign/mission lists (3.97-4.90%), but NOT the PLAY submenu, whose
+ * right-hand list falls onto a bright snow map: 1.00% centre text and 8.26%
+ * right-band text, both inside the live range (0.64-1.58%, 7.2-9.0%). One of
+ * thirty-eight measured frames therefore clears hudAnchors.present while being
+ * a menu. That is why present is an eligibility gate and measured data only --
+ * it never by itself declares a match reached; the reference score and
+ * phaseGuard still decide, and a PLAY submenu frame has to beat its own
+ * play_submenu reference to be called live_hud.
+ *
+ * The native right-hand weapon buttons are not drawn by this build at all
+ * (0.000-0.006 red fraction measured on live frames), so that anchor is now
+ * diagnostic only and no longer gates anything; the previous
+ * `rightHud >= 0.02` half of the test was unsatisfiable by construction.
+ * web/translated/mobile_acceptance.mjs carries its own copy of the replaced
+ * detector and is read-only here, so its hudPresent stays false by design.
  */
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -329,25 +366,59 @@ async function prepareReferences(page) {
       const data = read(img);
       frames.push({ name: item.name, label: item.label, data, ratio: innerRatio(data) });
     }
-    // Sample the bright inside edge of the HUD's fixed minimap rim at 256x144.
-    // The traffic and player markers within it change during a match.
-    const minimapRim = (data, width) => {
-      const lumaAt = (x, y) => {
-        const i = (Math.round(y) * width + Math.round(x)) * 4;
-        const channels = [data[i], data[i + 1], data[i + 2]];
-        return { luma: (channels[0] + channels[1] + channels[2]) / 3,
-          chroma: Math.max(...channels) - Math.min(...channels) };
+    // Measured fixed HUD plate of THIS build, in 256x144 sampling space.
+    //
+    // The replaced probe sampled a 24-angle ring at centre (19.4, 19.5), radius
+    // 14.6, asking for rim.luma - interior.luma >= 13. That geometry does not
+    // exist in this build: on ten captured live frames it scored 1/24 while a
+    // fully drawn menu scored 6/24, so it was reading unrelated scenery and
+    // hudAnchors.present could never become true.
+    //
+    // What the build really composites in the HUD slot is a bright circular
+    // plate hard against the top-left corner. Measured over ten live frames
+    // across all four mobile profiles: bright core luma 174-186 at radius
+    // 3.1x2.9, dark surround luma 49-52 at radius 7.0 offset by (+1.5, +2.0);
+    // 17-19 of 24 angles lit. Native-resolution inspection of the same plate
+    // (bbox 28,10-118,86 inside the 1920x1080 canvas) shows a circle with a
+    // bright rim and a shaded lower-right sector, ~21% reddish pixels. Absent
+    // or non-bright on boot/welcome frames, on a black frame and on flat fills.
+    const HUD_PLATE = { cx: 6.5, cy: 6.0, ix: 3.1, iy: 2.9, ox: 7.0, oy: 7.0,
+      dx: 1.5, dy: 2.0, luma: 150 };
+    const hudPlate = (data, width) => {
+      const height = width * 9 / 16;
+      const scale = width / 256;
+      const at = (x, y) => {
+        const px = Math.round(x * scale), py = Math.round(y * scale);
+        if (px < 0 || py < 0 || px >= width || py >= height) return null;
+        const i = (py * width + px) * 4;
+        return { luma: (data[i] + data[i + 1] + data[i + 2]) / 3 };
       };
+      const core = [], ring = [];
       let hits = 0;
       for (let i = 0; i < 24; i++) {
         const angle = i * Math.PI / 12;
-        const x = Math.cos(angle), y = Math.sin(angle);
-        const rim = lumaAt(19.4 + 14.6 * x, 19.5 + 14.6 * y);
-        const interior = lumaAt(19.4 + 12.4 * x, 19.5 + 12.4 * y);
-        if (rim.chroma < 65 && rim.luma - interior.luma >= 13) hits++;
+        const inside = at(HUD_PLATE.cx + HUD_PLATE.ix * Math.cos(angle),
+          HUD_PLATE.cy + HUD_PLATE.iy * Math.sin(angle));
+        const outside = at(HUD_PLATE.cx + HUD_PLATE.ox * Math.cos(angle) + HUD_PLATE.dx,
+          HUD_PLATE.cy + HUD_PLATE.oy * Math.sin(angle) + HUD_PLATE.dy);
+        if (!inside || !outside) continue;
+        core.push(inside.luma);
+        ring.push(outside.luma);
+        if (inside.luma > HUD_PLATE.luma) hits++;
       }
-      return hits;
+      const average = list => list.reduce((a, b) => a + b, 0) / (list.length || 1);
+      const coreLuma = average(core), ringLuma = average(ring);
+      // Brightness alone would accept a flat fill, so the caller also requires
+      // the measured core-minus-surround delta. The disc is strongly saturated
+      // (chroma 81-184 measured), which is why no chroma cap is applied: an
+      // earlier chroma ceiling rejected the plate on every live frame.
+      return { hits, samples: core.length, core: +coreLuma.toFixed(1),
+        ring: +ringLuma.toFixed(1), delta: +(coreLuma - ringLuma).toFixed(1) };
     };
+    // Kept under its original name and arity: the shared window.__PB_REF_CACHE
+    // contract and tests/test_phase_guard_canvas.mjs call minimapRim(data, W)
+    // and read rim >= 10 as "a bright fixed HUD element is present".
+    const minimapRim = (data, width) => hudPlate(data, width).hits;
     // At the 256x144 sampling size, the Brawl lettering occupies this patch.
     // Look for its shape even when the text is fading and sliding down. This
     // uses the approved native reference and ignores slow changes in luma.
@@ -484,7 +555,7 @@ async function prepareReferences(page) {
         deathColumns, deathMaskOverlap, deathVisible,
         blocked: introVisible || tutorialVisible || deathVisible };
     };
-    window.__PB_REF_CACHE = { W, H, frames, phaseGuard, minimapRim };
+    window.__PB_REF_CACHE = { W, H, frames, phaseGuard, minimapRim, hudPlate };
     return frames.length;
   }, refs);
 }
@@ -523,10 +594,38 @@ async function classifyState(page, captureLabels = [], minPresents = -1, require
         }
       return count ? +(red / count).toFixed(3) : 0;
     };
+    // Reference-free menu rejection. This build draws its menus OVER the live
+    // world, so the corner plate above is also composited on the main menu and
+    // on the submenus (measured: identical plate, delta 133.8). The only
+    // reference-free difference found is the menus' bright centre text, also
+    // sampled at 256x144: ten live frames across four mobile profiles measured
+    // 0.64-1.58%, the main menu 2.47-2.54%, and the campaign/mission lists
+    // 3.97-4.90%. It does not catch the PLAY submenu (1.00% centre, 8.26% in
+    // the right band, both inside the live range) because that list sits on a
+    // bright snow map. This is an extra requirement, never a replacement: it
+    // can only make hudAnchors.present harder to satisfy.
+    const centreText = () => {
+      let bright = 0, count = 0;
+      for (let y = Math.floor(0.15 * H); y < Math.floor(0.72 * H); y++)
+        for (let x = Math.floor(0.22 * W); x < Math.floor(0.78 * W); x++) {
+          const i = (y * W + x) * 4;
+          const c0 = ld[i], c1 = ld[i + 1], c2 = ld[i + 2];
+          if ((c0 + c1 + c2) / 3 > 150 &&
+              Math.max(c0, c1, c2) - Math.min(c0, c1, c2) <= 55) bright++;
+          count++;
+        }
+      return count ? +(100 * bright / count).toFixed(2) : 100;
+    };
+    const plate = (cache.hudPlate || (data => ({ hits: 0, delta: 0 })))(ld, W);
     const hudAnchors = { minimap: redFraction([0, 0, 0.14, 0.26]),
-      minimapRim: cache.minimapRim(ld, W),
+      minimapRim: cache.minimapRim(ld, W), plate, centreText: centreText(),
+      // Diagnostic only. The native right-hand weapon buttons are not drawn by
+      // this build: this patch measures the live 3D scene (0.000-0.006 red on
+      // ten live frames, 0.000 on the menu), so it must not gate anything. The
+      // old test `rightHud >= 0.02` was unsatisfiable by construction.
       rightHud: redFraction([0.78, 0, 1, 0.34]) };
-    hudAnchors.present = hudAnchors.minimapRim >= 10 && hudAnchors.rightHud >= 0.02;
+    hudAnchors.present = plate.hits >= 12 && plate.delta >= 90 &&
+      hudAnchors.centreText < 2.0;
     const unique = new Set();
     for (let i = 0; i < ld.length; i += 4)
       unique.add(`${ld[i] >> 3},${ld[i + 1] >> 3},${ld[i + 2] >> 3}`);
