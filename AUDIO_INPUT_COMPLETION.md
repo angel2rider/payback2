@@ -447,6 +447,22 @@ Notes that matter for anyone extending this:
   engine's own promote with its own arguments from the sink pump, which is permitted
   (driving exported functions with their own arguments), unlike faking state.
   A host-side copy of records into the bank is NOT acceptable and is ruled out.
+- **Caller captured directly: 0x215bbc, with x0 = 0x20.** Rather than keep guessing
+  which of the 83 call sites is live, the watch now records the caller and first
+  argument per site (guest x30 and x0 are exported globals g30/g0, so this touches no
+  memory). Watching 14 of the 83 call sites at once: every one of them executed ZERO
+  times, while 0x130a54 itself read 2 - so the live route was not in that set at all.
+  Capturing lr at the entry settles it:
+      130a54  count=2  lr=0x215bbc  x0=0x20
+      130ab0  count=2  lr=0x130a7c  x0=0x0
+  x0 = 0x20 is the same id seen in the level-start jingle, and 0x130ab0 is called from
+  0x130a7c inside the same function. So the ONLY live driver of the promote code is the
+  jingle path 0x215bbc, twice, at level start - which is precisely why nz rises to
+  91,092 / 107,454 / 138,146 (run to run) during entry and then freezes.
+- **Instrument upgraded (committed, opt-in).** PB_CFG_WATCH now allocates 3 exported
+  i64 globals per watched address - watch_A (count), watchlr_A (caller), watchx0_A
+  (first arg) - and the probe reports presence explicitly (_present N/M) so a missing
+  export can never again masquerade as a zero count.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
