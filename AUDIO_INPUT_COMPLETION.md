@@ -813,6 +813,37 @@ Notes that matter for anyone extending this:
 - **Left in the tree, default-OFF.** PB_CFG_COVER / PB_CFG_COVER_OUT are opt-in; the default
   build is byte-identical to pinned (verified 6543e22b250dc554 after restoring), so the coverage
   instrument cannot affect the shipped artifact or the acceptance path.
+- **COVERAGE PUSH BEGUN (goal-d8728fa9). Stage A + B + C deliverables.**
+  A: instrumented wasm built ONCE and stashed at /tmp/pbtools-c/scene_cover.wasm
+  (7bfe45dfb07b012d, 22,320,591 B). `tools/cover/measure.sh` swaps it in, runs a real-input
+  session, swaps the PINNED artifact back and verifies the restore - so no measurement run can
+  leave an instrumented binary in the tree. Shipped artifact verified IDENTICAL_TO_PINNED
+  (6543e22b250dc554) after every run.
+  B: content sweep. Menus are BYTE-STABLE (3 consecutive screenshot hashes identical over 1.2 s
+  apart), so a canvas hash is a clean "new screen" oracle. A DFS explorer (tools/cover/explore.mjs)
+  walked 14 distinct states, 40 clicks. Result: fn 794/4808 = 16.5%, insns 241,824/675,875 =
+  35.8% (from 15.6%/34.0%). Doubling session length to 2x90 s moved it <1 point: WE ARE AT A
+  PLATEAU, not a duration limit. Rendering is healthy during it (41.1 fps, 43.1 pumps/s,
+  presents +411/10 s), so the plateau is not a stalled loop.
+  C: triage. tools/cover/bulk.py classifies every uncovered function by the strings it
+  references. Uncovered = 4,014 functions / 434,051 instructions (64.2% of the engine):
+      unknown 2987 fn / 337,922 insns      script  111 fn / 40,529 insns
+      fs       308 fn /  21,287 insns      input   203 fn / 13,900 insns
+      ui       168 fn /   8,841 insns      render   89 fn /  5,339 insns
+      network   82 fn /   2,142 insns      video    44 fn /  1,963 insns
+      audio     22 fn /   2,128 insns
+  Individual reads: 0x238bc4 (4,724 insns) is the SCRIPT TRIGGER system
+  ("AddTrigger_script( %d, %d, %d, %d, %d, %d ): Too many triggers"). 0x1eb340 (34,847 insns,
+  the single largest function in the engine, 5.2% of all code) IS reachable - its caller
+  0x20d700 sits in 0x20d698 which IS covered - but the call is gated on 0xefd14 returning
+  non-null and `*(sp+0x20) >= 9`, i.e. on a message/stream that our session never produces.
+- **What this means for "100%", stated before more work is spent chasing it.** The plateau is
+  content-driven, and the buckets say where the content lives: script/trigger execution and
+  the message-dispatched giants. Reaching 100% requires driving the engine through the game's
+  OWN content paths (missions, modes) rather than more minutes of the same match. That is the
+  work of the next stages, and the honest expectation is that some residual will prove
+  unreachable (network peers, dead code, platform-only paths) - which is why stage C exists:
+  every one of the 4,014 will end up in an explicit bucket with evidence, not in a percentage.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
