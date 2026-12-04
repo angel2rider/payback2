@@ -1,0 +1,12 @@
+Caller graph for 0x1db0ec (SETTINGS_MergeSaveBuffer, 16494 insns = 10.5% of engine)
+
+  caller 0xefa38  site 0xefab4  size=45    covered=False Java_net_apex_1designs_payback2_PaybackActivity_GAME
+  caller 0x20d4c0  site 0x20d588  size=72    covered=True  
+
+Callees of the JNI import entry 0xefa38:
+  -> 0x20d5e0 x1   size=46    covered=False 
+  -> 0x1db0ec x1   size=16494 covered=False 
+
+Callees of 0x1db0ec itself (2 total):
+  -> 0x1a718c x162 size=6     covered=False 
+  -> 0x1d2554 x3   size=159   covered=False 

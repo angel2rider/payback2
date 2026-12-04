@@ -1133,6 +1133,33 @@ Notes that matter for anyone extending this:
   act that adds an ELEMENT to the array (refs are madd x8,x22,x8,x21 = base + stride*index), which is
   consistent with MERGE_SAVEBUFFER only ever running when there is a second data source to merge.
   Whole probe cost 145 s on the light instrument - previously this class of experiment was a round.
+- **STAGE D9d: THE 10.5% IS ANDROID-IMPORT-GATED. Caller graph settles it (tools/cover/merge_door.txt).**
+  The count at struct+4 is not raised by menus (25/25 clicks) and not by a full played match, while
+  sibling fields DO move under gameplay. So I read the door itself instead of guessing again:
+      0xefa38  Java_net_apex_1designs_payback2_PaybackActivity_GAME_MergeData  45 insns  UNCOVERED
+          -> 0x1db0ec   x1   16,494 insns  UNCOVERED
+          -> 0x20d5e0   x1   46 insns      UNCOVERED
+      0x20d4c0  (72 insns, COVERED, reached from 0x157aa8/0x229c88)
+          -> 0x1db0ec   x1
+  Both doors are now named. The FIRST is the Android JNI import entry - the Java-side "import/merge
+  data from another device" action. In the browser port there is NO Java caller, so that door cannot
+  be knocked on at all. The SECOND is native (0x20d4c0) and IS covered, but its list count is 0 in
+  every state I can reach.
+- **This forces a PARTIAL REVERSAL of D9b, and I want that on the record.** D9b correctly killed
+  "0x1db0ec is JNI glue" (callee census: 2 callees, 0 JNI). But killing that does NOT make it
+  ordinary reachable engine logic. The accurate bucket is narrower than either of my previous claims:
+      code: NATIVE, self-contained merge logic (not JNI glue) - D9b stands
+      trigger: ANDROID-ONLY (JNI entry 0xefa38 is the primary door; no browser equivalent exists)
+      so: 16,494 insns / 10.5% are ANDROID-IMPORT-GATED - reachable in principle via the native
+          caller 0x20d4c0, but only when a second data source raises the count, and no action
+          available in the port does that.
+  That is the honest resolution: not "dead", not "missing subsystem" (the code and its native caller
+  are both translated and emitted), but gated behind a feature the browser build cannot trigger. It
+  belongs in the Android-only bucket on evidence, and it is the single largest such item.
+- **No script/pack/import content path exists to fake it.** Swept all 194 file-path strings in the
+  .so: the Additional set is assets (glyphs, .amct textures, SoundData.dat, MapRoute.dat,
+  charPresets.dat). There is no "Scripts/", no "*.pack", no "import" path. So the second data source
+  is NOT a content file this port could add - it is data the Android wrapper supplies at runtime.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
