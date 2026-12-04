@@ -936,6 +936,24 @@ Notes that matter for anyone extending this:
   remaining work is to populate that list, not to fake a JNI call. Photon by contrast genuinely
   has zero covered callers (1,297 functions, 49,209 insns) - it is entered through indirect
   dispatch only, so it needs the multiplayer UI path.
+- **STAGE D4 MEASURED: the 0x1db0ec door list is EMPTY, and it is not save-derived.**
+  One session reading *(u32*)(0x24624f4) directly, before any interaction:
+      boot   count=0  gameCount(i16[0x3a7000])=-1  ctr(i16[0x1425d48])=0   presents 26
+      menu   count=0  gameCount=-1                 ctr=1                   presents 72
+  So the list that gates SETTINGS_MergeSaveBuffer is empty at boot even with a save present, and
+  empty on the menu. Combined with the frontier result (0x1db0ec has exactly one covered caller,
+  0x20d4c0, which early-outs on count<1), this rules out the two cheapest theories: it is not
+  populated by the save deserializer, and it is not populated by reaching the main menu. It is
+  populated either mid-gameplay or by a specific screen we have not entered.
+  The same session STALLED inside nav.enterMatch() - the third click-flow stall in four rounds -
+  so the match read never printed. Clicking is the fragile operation here, not boot, not coverage
+  dumping, not memory reads.
+- **Harness fix #3, and the rule that finally makes stalls cheap.** `timeout 900` alone was
+  insufficient: the driver ignored SIGTERM while inside a long wasm call, so the wrapper waited
+  anyway. Sessions now run as `timeout -s KILL` (unignorable) with output to a FILE, and every
+  result is appended to disk incrementally AS IT IS PRODUCED - which is why this round still
+  yielded the boot and menu rows above despite the stall. Data that reaches disk survives; data
+  buffered in a pipe does not. That is now the standard for every probe.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
