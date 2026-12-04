@@ -528,6 +528,10 @@ def _indwatch_prologue():
     out = bytearray()
     _tg = G_INDWATCH_BASE + len(_INDWATCH_SLOTS)   # dedicated total slot
     out += bytes([0x23]) + T.uLeb(_tg) + T.i64const(1) + bytes([0x7c, 0x24]) + T.uLeb(_tg)
+    _tf, _tl = _tg + 1, _tg + 2                  # first / last target seen
+    out += (bytes([0x23]) + T.uLeb(_tf) + bytes([0x50]) +          # first == 0 ?
+            bytes([0x04, 0x40]) + bytes([0x20, 0, 0x24]) + T.uLeb(_tf) + bytes([0x0b]))
+    out += bytes([0x20, 0, 0x24]) + T.uLeb(_tl)
     for addr, i in sorted(_INDWATCH_SLOTS.items()):
         gi = G_INDWATCH_BASE + i
         out += bytes([0x20, 0]) + T.i64const(addr) + bytes([0x51])   # addr == target
@@ -736,7 +740,7 @@ def build_module(ranges, data, so=None, preserve_state=False,
     if _WATCH_SLOTS:
         nglobals = max(nglobals, G_WATCH_BASE + 6 * len(_WATCH_SLOTS))
     if _INDWATCH_SLOTS:
-        nglobals = max(nglobals, G_INDWATCH_BASE + len(_INDWATCH_SLOTS) + 1)
+        nglobals = max(nglobals, G_INDWATCH_BASE + len(_INDWATCH_SLOTS) + 4)
     g_cover = 0
     if _COVER:
         g_cover = max(nglobals, G_WATCH_BASE + 6 * len(_WATCH_SLOTS), G_GUEST_PC + 1) + 8
@@ -808,7 +812,10 @@ def build_module(ranges, data, so=None, preserve_state=False,
         add_export(b"get_fp_high_bits", 0, dispatch_index + 3)
         add_export(b"set_fp_high_bits", 0, dispatch_index + 4)
         add_export(b"guest_pc", 3, G_GUEST_PC)
-        add_export(b"indw_total", 3, G_INDWATCH_BASE + len(_INDWATCH_SLOTS))
+        _tb2 = G_INDWATCH_BASE + len(_INDWATCH_SLOTS)
+        add_export(b"indw_total", 3, _tb2)
+        add_export(b"indw_first", 3, _tb2 + 1)
+        add_export(b"indw_last", 3, _tb2 + 2)
         for _a, _i2 in sorted(_INDWATCH_SLOTS.items()):
             add_export(("indw_%x" % _a).encode(), 3, G_INDWATCH_BASE + _i2)
         for _a, _gi in sorted(_WATCH_SLOTS.items()):

@@ -70,3 +70,33 @@ be entered through the host_call fallback path, which this build does not instru
 NEXT: instrument the br/blr -> env.host_call fallback (target in x0, c != dispatch_index) with the
 same compare-and-increment, then re-run. Only when the control fires non-zero is a zero on the 40
 worth anything.
+
+
+## D10d: THE CAPTURE POINT IS WRONG, AND THE EVIDENCE IS UNAMBIGUOUS
+Added indw_first / indw_last (the first and most recent target the dispatcher received, plus the
+existing indw_total). One clean played session:
+
+    phase   presents gameCount indw_total  first        last         indw_hit
+    boot          26        -1     24,899  0x78010025   0x78010025   0
+    menu          74        -1     33,133  0x78010025   0x78010025   0
+    match        219        30    122,357  0x78010025   0x78010025   0
+    played       294        54    254,322  0x78010025   0x78010025   0
+
+254,322 dispatcher entries and EVERY ONE carries the identical target 0x78010025. Checked it
+against the binary: the u32 and u64 patterns occur ZERO times in libpayback2.so, and the value lies
+outside every PT_LOAD segment (highest end is 0x24da9f0). So it is not a guest code address at all -
+it is a foreign/uninitialised value.
+
+=> The dispatcher IS being entered 254,322 times (indw_total is trustworthy: it only counts entry),
+but reading `local 0` at that point does not yield the guest target. Which means my per-target
+comparisons are testing a slot that never holds the address I care about - consistent with the
+controls also reading zero, and it retires the earlier reading entirely.
+
+WHERE THE CAPTURE MUST MOVE: to the `br`/`blr` emission site in translate_cfg.py (~line 333), where
+the target register IS known symbolically (`target_code = T.reg_get(...)` before X30 is clobbered),
+rather than inside the generated dispatcher after argument shuffling. Instrument there, keep
+indw_total at the dispatcher as the entry-count control, and only then trust per-target numbers.
+
+STATUS OF THE 40: still unknown. Nothing measured so far - neither the earlier 0/33, nor 0/46 with
+dead controls, nor this constant-target run - supports calling them dead. The instrument has to be
+proven to fire on a known-reached address first.

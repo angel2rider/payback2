@@ -15,9 +15,9 @@ const read = async (tag) => {
     const iw = await withTimeout(page.evaluate(() => { const th = window.__PB_STATIC.runtime.threads, agg = {};
       for (const t of th.all()) { const raw = t.raw || {}; for (const k in raw) { if (!k.startsWith("indw_")) continue;
         let x = 0; try { x = Number(raw[k].value); } catch (_) {} if (!(k in agg) || x > agg[k]) agg[k] = x; } }
-      const hit = {}; let total = 0; for (const k in agg) { if (k === "indw_total") { total = agg[k]; continue; } if (agg[k] > 0) hit[k.slice(5)] = agg[k]; }
-      return { n: Object.keys(hit).length, hit, total }; }), 15000, "indw");
-    log("M " + JSON.stringify({ tag, ...v, indw_total: iw.total, indw_hit: iw.n, indw: iw.hit }));
+      const hit = {}; let total = 0, first = 0, last = 0; for (const k in agg) { if (k === "indw_total") { total = agg[k]; continue; } if (k === "indw_first") { first = agg[k]; continue; } if (k === "indw_last") { last = agg[k]; continue; } if (agg[k] > 0) hit[k.slice(5)] = agg[k]; }
+      return { n: Object.keys(hit).length, hit, total, first: first >>> 0, last: last >>> 0 }; }), 15000, "indw");
+    log("M " + JSON.stringify({ tag, ...v, indw_total: iw.total, first: "0x" + iw.first.toString(16), last: "0x" + iw.last.toString(16), indw_hit: iw.n, indw: iw.hit }));
   } catch (e) { log("M_ERR " + tag + " " + (e && e.message || e)); }
 };
 try {
