@@ -1035,6 +1035,24 @@ Notes that matter for anyone extending this:
   full instrument's 943 s, so if the run failed at boot the wall time proves nothing either way.
   Next attempt must capture the child's FULL stdout/stderr to a file instead of a grep pipeline;
   the grep is why I cannot say whether this was a boot failure, a navigation timeout, or a crash.
+- **STAGE D8b: THE SILENCE IS FULLY EXPLAINED, AND IT WAS TWO DIFFERENT FAILURES.**
+  Fixing the instrument was the prerequisite: output now goes to a file and each phase is appended
+  as it completes. That immediately separated what D8 had merged into one blank result.
+  Failure 1 - the driver THREW, it was not killed:
+      ProtocolError: Runtime.callFunctionOn timed out. Increase the 'protocolTimeout' setting...
+  One evaluate exceeded launch.mjs's protocolTimeout of 300000 ms under load, so puppeteer tore
+  down the connection (guard_rc=1, not 137). Raised to 900000 ms; this is a harness limit, not a
+  port defect, and it retro-explains why some earlier "hangs" returned nothing while the engine
+  itself was fine.
+  Failure 2 - now that it gets far enough to fail honestly:
+      PH start -> PH boot1_ok ms 5557 -> PH match1 tries 7 -> TargetCloseError:
+      Protocol error (Input.dispatchKeyEvent): Target closed        (wall 137 s)
+  So the LIGHT BUILD BOOTS AND ENTERS A MATCH and then the RENDERER TARGET CLOSES during play.
+  That is a renderer crash, not a stall and not a timeout, and it is a different symptom from the
+  full instrument (which completed at 42.1%). Open question for the control run: does the same
+  ab_run.mjs crash on the FULL instrument too? If yes, the fault is in my new ab_run script or is
+  generic flakiness; if no, PB_CFG_COVER_MIN=500 specifically destabilises the renderer, which
+  would be a genuine instrument bug worth fixing rather than working around.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
