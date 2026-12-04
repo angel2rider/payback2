@@ -638,6 +638,31 @@ Notes that matter for anyone extending this:
   them is the same unlocated writer of rec+0x2c from the sixth correction. Both open questions
   now converge on ONE missing routine: the voice allocate that seeds a record's sample base and
   position. That is the fix target.
+- **EIGHTH correction, the largest one: THE BANK IS POPULATED AND THE RECORDS ARE LIVE.**
+  Direct memory reads on the pinned artifact (no instrumentation, no rebuild):
+      MENU   bank = [0x1415bf0,0,0x1415bf0,0,...]   recs all zero, l2c=-1 (free)   nz=0
+      ENTRY  bank = [0x14058b0,0,0x1405a70,0,...]  REAL record pointers
+             rec0 p0=0x3b5f27c p10=0x3b601e7 s28=5374 l2c=20000000 w20=0
+             rec3 p0=0x3bdf4bc p10=0x3bfb5fb s28=-1   l2c=100      w20=100
+      MATCH  bank = [0x1407bb0,0,0x14079b0,...]    rec0 p0 advanced 0x3b5f27c -> 0x3b5fc71
+  So in-match the bank holds live record pointers, the records hold real sample bases and
+  non-zero ids, and the sample base ADVANCES between entry and match. Corrections 2 through 6
+  all rested on "the bank never receives records / active bank is stale sentinel". That is
+  FALSIFIED at match time and retracted wholesale - not amended, retracted. The 10-fold
+  sentinel bank I measured was the MENU state, and I generalised it to the match.
+- **What survives, and what is now the only contradiction left.** The mixer reads live records,
+  the records advance, and nz stays frozen at 74,716 for the whole match. Live input plus
+  frozen output means the discriminator is INSIDE the per-voice path. The one field that
+  separates the records in the same snapshot is rec+0x20: 0 for rec0..rec2, 100 for rec3 -
+  and 0x1304d8 `str wzr,[x4,#0x20]` is exactly what the stop path writes when clearing a slot.
+  So rec+0x20 is the per-voice gate (state/volume), the stop routine zeroes it, and a voice
+  whose +0x20 is 0 mixes nothing. That is now the single hypothesis, and it is one read away
+  from confirmation: watch rec+0x20 of the record the pump actually renders, over time.
+- **Note the discipline failure worth recording.** Four rounds of careful instrumentation went
+  into a chain built on a MENU-state reading generalised to MATCH state. The instrument was
+  sound each time; the sampling context was not. Cheap direct memory reads on the pinned
+  artifact just falsified in one probe what six instrumented builds could not. Prefer the
+  unaided read of the real state before building an instrument for it.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
