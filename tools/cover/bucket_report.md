@@ -5,6 +5,18 @@ tools/cover/cover_map.json (function/instruction inventory) and hits_baseline.js
 (measured execution set). Names are the engine's own; 'unnamed-engine-body' means no
 symbol covers the address, not that the function is unreachable.
 
+EVIDENCE STANDARD (updated stage D10h). A function is called "dead" only when four independent
+checks agree, and the dynamic check is only trusted because a control by construction fires:
+  S1 no `bl`/`b`-with-link caller anywhere in .text (static)
+  S2 no `adrp`+`add` materialisation of its address, under the rd==rn matcher AND the register-
+     tracking matcher (static; mataddr.py / mataddr2.py)
+  S3 no R_AARCH64_RELATIVE function-pointer slot covering it (static; relocations)
+  D1 never a target at the br/blr EMISSION SITE during a full played session, while a known
+     constant-target branch in a covered function fires in the SAME session (dynamic; indwatch.md)
+The dynamic capture point matters: measuring inside the generated dispatcher is invalid (it reads
+the calling function's own start, not the target), and a "covered function with no bl caller" is not
+a valid control (such functions can be entered by a tail b or from the host). See indwatch.md D10d-D10g.
+
 | bucket | functions | instructions |
 |---|---|---|
 | unnamed-engine-body | 125 | 156309 |
@@ -69,3 +81,29 @@ symbol covers the address, not that the function is unreachable.
 |---|---|---|
 | 0x348eb4 | 552 | _Z12EG_vswprintfPwmPKwSt9__va_list |
 
+
+
+## Bucket status against the evidence standard
+
+| bucket | functions | insns | S1 | S2 | S3 | D1 | status |
+|---|---|---|---|---|---|---|---|
+| unnamed-engine-body | 125 | 156309 | partial | partial | partial | n/a | OPEN - not yet run through all four |
+| photon-networking | 4 | 5063 | no | no | no | n/a | import-gated class (needs a live Photon server) |
+| crypto-tls | 4 | 4236 | no | no | no | n/a | import/data-gated class |
+| jni-android-bridge | 2 | 1462 | no | no | no | n/a | Android-only by construction |
+| opus-codec | 1 | 1042 | no | no | no | n/a | needs audio encode path |
+| engine-cxx-named | 1 | 552 | no | no | no | n/a | named, small, path not yet reached |
+
+Of the 137, the 99 "indirect-only" set was split (dispatch99.txt) into:
+  A  59 fn / 62,493 insns  - reachable, but gated behind a chain this port cannot drive yet
+  B  40 fn / 52,456 insns  - FOUR-LINE evidence now complete: no bl caller, no adrp+add under
+                             either matcher, no RELATIVE pointer slot, and never a br/blr target in
+                             a full played session (440,003 transfers) with a live positive control
+                             (0x3204b4 fired 10 times in that same session).
+  B STATUS: NOT dead-proven. Remaining hypotheses are (a) dead in the original build, or (b)
+  reachable only via a data-driven trigger this port cannot produce - the same class as the
+  cloud-save merge. Separating (a) from (b) needs a trigger we do not have, not a better instrument.
+
+The 10.5% (16,494 insns) at 0x1db0ec SETTINGS_MergeSaveBuffer is in bucket A's class: the chain is
+closed (0xefa38 Java_..._GAME_MergeData -> 0x20d5e0 PROFILE_QueueMergeCloudSavedData -> 0x20d4c0
+drainer -> 0x1db0ec) and no native producer exists.
