@@ -1117,6 +1117,22 @@ Notes that matter for anyone extending this:
   0x212668, 0x21347c, 0x2137c4, 0x213b0c, 0x214a44, 0x214c08, 0x214dcc, 0x214f98, 0x21522c,
   0x21574c, 0x216dac are not. So the struct is live and reachable; only the specific write that
   raises the count is missing. That is a targeted state-drive, not a subsystem to implement.
+- **STAGE D9c: MEASURED NEGATIVE - MENUS AND NORMAL PLAY DO NOT RAISE THE COUNT, AND THE PROBE IS SELF-CHECKED.**
+  Built tools/cover/countprobe.mjs: reads the struct at 0x24624f0 straight out of guest memory
+  (g0 at +0, g4 at +4, f16 at +0x10, f26 at +0x1e, f30 at +0x30) alongside the liveness markers,
+  sweeps 25 clicks over the whole button band (5x5 grid, y 300..620), then enters a match and plays
+  60 steps. The read is live and the struct is writable - proven by gameplay moving fields:
+      boot   count -1  ctr 0  presents 155   g4 0  f26 0x00000000  f30 0x00000000
+      match  count 12  ctr 1  presents 199   g4 0  f26 0x01000000  f30 0x00000000
+      play40 count 127 ctr 1  presents 592   g4 0  f26 0x01000001  f30 0x01010101
+      final  count 137 ctr 0  presents 899   g4 0  f26 0x01000001  f30 0x01010101
+  25/25 menu clicks: g4 unchanged. A full played match: g4 unchanged. **So the count that gates
+  0x1db0ec is not raised by the menus and not raised by playing.** Since f26/f30 DO move under
+  gameplay, this is not a stale or mis-addressed read - it is the struct's own +4 field genuinely
+  staying 0. The door is therefore neither UI navigation nor match simulation; it is some load/import
+  act that adds an ELEMENT to the array (refs are madd x8,x22,x8,x21 = base + stride*index), which is
+  consistent with MERGE_SAVEBUFFER only ever running when there is a second data source to merge.
+  Whole probe cost 145 s on the light instrument - previously this class of experiment was a round.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
