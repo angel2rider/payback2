@@ -463,6 +463,25 @@ Notes that matter for anyone extending this:
   i64 globals per watched address - watch_A (count), watchlr_A (caller), watchx0_A
   (first arg) - and the probe reports presence explicitly (_present N/M) so a missing
   export can never again masquerade as a zero count.
+- **Render source confirmed statically - the bank, not records.** The live render call
+  site 0x1308d0 reads: `0x1308b4 add x9,#0xc48` (base 0x1425c48); `0x1308b8 ldrsh x8,
+  [#0xd48]` (ctr); `0x1308c0 add x21,#0xc42` (buffer 0x141dc42); `0x1308cc add
+  x1,x9,x8,lsl #7`. So the call is render(buffer=0x141dc42, bank=0x1425cc8, frames).
+  There is no per-record render path to fall back on: both call sites of 0x130448
+  (0x13084c, 0x1308d0) are in the one pump and both pass the bank.
+- **The multi spawner provably never links into it.** Sweeping every branch in
+  0x1311b4..0x1315a0: its only callees are 0x3787c0 / 0x3787d0 (mutex lock/unlock),
+  0x378900 (memcpy) and internal 0x131288, 0x131324, 0x1313b8, 0x1314e8. **Zero
+  calls into 0x130a00-0x130c00**, i.e. no promote, no bank write. The bank link for a
+  voice exists only inside 0x130a54, whose single live caller is 0x215bbc (x0=0x20,
+  the jingle) running twice.
+- **The fix therefore has exactly two honest shapes, both next round:**
+  (a) find the engine's multi-voice render entry (it must take records at 0x14057f0
+      or a pointer to them) and drive it with the record's own fields via
+      rt.threads.invoke - permitted, since the arguments are the engine's own; or
+  (b) drive the engine's own link (0x130a54 with the voice's own id/rate) from the
+      sink pump when a record is live.
+  Copying records into the bank from JS is NOT a fix and stays ruled out.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
