@@ -616,6 +616,28 @@ Notes that matter for anyone extending this:
   (which is why both 0x38e0f8 and 0x3a7008 looked unreferenced); (ii) find the writer of
   that pointer and the writer of the table at 0x1529ac0; (iii) compare that address range
   against where the port actually placed the decoded SoundData bytes.
+- **The source-side measurement, and it is the sharpest number in this whole document.**
+  Capturing x14, x25 and x8 at the fetch itself (stride-6 globals) in a clean match:
+      130520 c=172  x0=0x7fff  x8=0x100  x14=0x1529ac0  x25=0x3b37b07  lr=0x0
+      130554 c=172  (identical)      table @0x1529ac0 = [-1,-1,-32768,21845]
+      *(u32*)0x38e0f8 = 0x1529ac0   (constant menu -> match, byte-identical)
+  **172 sample fetches for an ENTIRE match.** At a healthy 43 blk/s pump a single live voice
+  should fetch on the order of 44,100/s, i.e. ~2.6M per minute. We see 172, total, and every
+  input to those fetches - x14, x25, the table contents - is unchanged between menu and match.
+  So the mixer is not being called with live voices; it is run 172 times over a frozen
+  context and multiplies a frozen table. That is the silence, quantified.
+- **This also finally reconciles the pump rates.** blk climbs 43/s and 0x130448 is entered 966x
+  while only 172 fetches occur: the pump is asked to produce buffers continuously and the mix
+  loop runs, but the per-voice sample path is entered at ~1.5/s, not per sample. The pump's
+  healthy rate was never evidence that audio was flowing - it only ever measured the sink
+  pulling, which is exactly the mistake this document opened with.
+- **Next round, exact and finally narrow:** x25 = 0x3b37b07 is record+0x10 for the live record
+  and is FROZEN, so the record's sample base is never advanced nor re-read per voice. Find who
+  writes record+0x10 (the sample base) and record+0x28/+0x24 (the position fields used in
+  0x130534/0x13053c to build the fetch index), and check whether the allocator that should set
+  them is the same unlocated writer of rec+0x2c from the sixth correction. Both open questions
+  now converge on ONE missing routine: the voice allocate that seeds a record's sample base and
+  position. That is the fix target.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
