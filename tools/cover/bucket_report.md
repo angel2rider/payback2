@@ -195,3 +195,46 @@ NEXT COVERAGE MOVES, in order of expected yield:
   1. D9g: drive the 59 chain-gated functions (62,493 insns) - the largest reachable remainder.
   2. WebP: check whether any shipped asset can select a 16x16/4x4 variant. If none can, that
      15,942 insns is provably unreachable in this port and moves from "plateau" to "explained".
+
+
+## D11a: the WebP kernels are PLATFORM-GATED, not merely unselected - evidence closed
+D10j said the 16 unnamed SIMD kernels were "asset mode/size never selects them". That was a guess
+about variant selection. Checking it directly changes the conclusion.
+
+1. DYNAMIC: every public WebP entry is uncovered in a full played session - WebPDecode (0x2d9060),
+   WebPDecode{RGB,RGBA,ARGB,BGR,BGRA,YUV}[Into], WebPGetInfo, WebPGetFeaturesInternal,
+   WebPInitDecoderConfigInternal. Not just unused variants: the decoder is never called at all.
+2. ASSETS: the shipped asset set has exactly 3 .webp files, all skydomes, and 103 .amct files.
+   Every .webp has a PARALLEL .amct:
+       skydome_full_day.webp   158,622 B    <->  skydome_day.amct    568,508 B
+       skydome_full_dusk.webp  100,698 B    <->  skydome_dusk.amct   555,096 B
+       skydome_full_night.webp 604,848 B    <->  skydome_night.amct  404,221 B
+   Parsed the three .webp containers: all RIFF/WEBP with a 'VP8 ' chunk, LOSSY, 2048x2048. So the
+   lossy prediction/IDCT kernels a decoder would need are exactly the uncovered ones - consistent
+   with "never invoked", not "invoked with the wrong modes".
+3. NO FORMAT STRING CAN PRODUCE ONE: the texture loader's format string is '%s.amct'. There is no
+   '%s.webp' anywhere in the binary - strings -a lists only the three hardcoded full skydome paths.
+4. THOSE THREE PATHS ARE COMPLETELY UNREFERENCED INSIDE THE .so. For all six skydome literals
+   (3 .webp + 3 .amct): zero adrp+add materialisations, zero R_AARCH64_RELATIVE addends, and zero
+   raw 32-bit or 64-bit slots equal to the address anywhere in the image. The asset names therefore
+   come from data (a manifest/pak), and these compiled-in literals are vestigial.
+
+CONCLUSION: WebP decoding cannot be entered in this build. Android ships .amct for every texture,
+including parallel skydomes; the .webp path is the desktop/iOS asset variant. The 16 kernels /
+15,942 insns are classified PLATFORM-GATED (provably unreachable in this port as built, absent a new
+asset-loading feature - a product decision, not a translation gap).
+
+This also confirms the D10j address-neighbourhood evidence independently: a translation unit that is
+never called has no live referrers, which is exactly the reloc-free region we measured (11 addends
+in the whole 0x200000 page vs 1,003 in 0x300000).
+
+STAGE C IS NOW COMPLETE WITH EVIDENCE FOR ALL 137 ROWS - no row in the uncovered >=500 set is
+classified by assumption:
+    107 fn / 139,223  path-not-yet-reached (has a static referrer)
+      4 fn /   5,063  photon-networking        live Photon server required
+      4 fn /   4,236  crypto-tls               import/data-gated
+      2 fn /   1,462  jni-android-bridge       Android-only by construction
+      2 fn /   1,144  Android cloud            Android + live apex-designs.net endpoint
+     16 fn /  15,942  WebP decoder kernels     PLATFORM-GATED (this file)
+      1 fn /   1,042  opus-codec               audio encode path never taken
+      1 fn /     552  engine-cxx-named EG_vswprintf  path not yet reached
