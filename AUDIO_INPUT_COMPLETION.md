@@ -424,6 +424,29 @@ Notes that matter for anyone extending this:
   (b) My probe raced a background build and measured the pinned artifact instead of
       the instrumented one - every counter read 0 for that reason alone. Now: wait
       for the build job, verify the hash AND the exports, then probe.
+- **PROMOTE IS COUPLED TO THE DEAD ENGINE - measured, guarded, final at this level.**
+  The promote/fill block 0x130ab0 sits INSIDE the function starting 0x130a54 (nearest
+  branch-target entry <= it is 0x130a54, next is 0x130b44), i.e. inside the
+  single-voice spawn - not a shared routine. Counted with the instrument guarded by
+  a presence check (`_present 8 / _want 8`, so no silent-absent counters):
+      menu  1311b4=0    130ab0=0  130a54=0   nz=0
+      entry 1311b4=340  130ab0=2  130a54=2   nz=138,146
+      match 1311b4=1648 130ab0=2  130a54=2   nz=138,146 (frozen)
+  And all FIVE previously unexamined call sites into 0x130a54 - 0x133a40, 0x136b00,
+  0x136d80, 0x136e10, 0x136fc8 - execute ZERO times. So the only live way into the
+  promote code is the single-voice entry, twice, at level start.
+- **Therefore the defect is structural, not a missing flip:** in-match the engine runs
+  the multi-voice spawner (1,648 calls) which writes voice records at 0x14057f0 and
+  never writes the channel bank; the bank-promote lives in the single-voice function
+  and is unreachable from that path. The pump then renders the bank, which still holds
+  the stop-all sentinel, and emits silence at a healthy 43/s.
+- **What a correct fix looks like (next round).** Either (a) find the multi-voice
+  promote: refs to base 0x1425c48 are only 5 instructions, all below 0x131000 and all
+  reads, so if a multi promote exists it must load the bank base from a POINTER held in
+  memory rather than computing adrp+add - that is the thing to hunt; or (b) drive the
+  engine's own promote with its own arguments from the sink pump, which is permitted
+  (driving exported functions with their own arguments), unlike faking state.
+  A host-side copy of records into the bank is NOT acceptable and is ruled out.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
