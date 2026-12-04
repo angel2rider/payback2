@@ -1,0 +1,52 @@
+Gate struct at 0x24624f0 - every instruction referencing it (+/-64)
+
+  0x1da6dc ref 0x24624f0 off= -4  fn=0x1da5ac size=89    covered=False 
+  0x20d538 ref 0x2462504 off=+16  fn=0x20d4c0 size=72    covered=True  
+  0x20d540 ref 0x24624f0 off= -4  fn=0x20d4c0 size=72    covered=True  
+  0x20d634 ref 0x24624f0 off= -4  fn=0x20d5e0 size=46    covered=False 
+  0x20e254 ref 0x24624f0 off= -4  fn=0x20e230 size=33    covered=True  
+  0x20e48c ref 0x246251c off=+40  fn=0x20e3a8 size=1496  covered=True  
+  0x20e868 ref 0x24624f0 off= -4  fn=0x20e3a8 size=1496  covered=True  
+  0x20ee04 ref 0x2462512 off=+30  fn=0x20e3a8 size=1496  covered=True  
+  0x20ef68 ref 0x2462509 off=+21  fn=0x20e3a8 size=1496  covered=True  
+  0x20f088 ref 0x246250a off=+22  fn=0x20e3a8 size=1496  covered=True  
+  0x20f1a8 ref 0x246250e off=+26  fn=0x20e3a8 size=1496  covered=True  
+  0x20f2c8 ref 0x246250b off=+23  fn=0x20e3a8 size=1496  covered=True  
+  0x20f3e8 ref 0x246250c off=+24  fn=0x20e3a8 size=1496  covered=True  
+  0x20f508 ref 0x246250d off=+25  fn=0x20e3a8 size=1496  covered=True  
+  0x20f7ec ref 0x2462505 off=+17  fn=0x20e3a8 size=1496  covered=True  
+  0x20f954 ref 0x2462507 off=+19  fn=0x20e3a8 size=1496  covered=True  
+  0x20fa74 ref 0x2462508 off=+20  fn=0x20e3a8 size=1496  covered=True  
+  0x20ffe8 ref 0x2462504 off=+16  fn=0x20fb08 size=396   covered=True  
+  0x210944 ref 0x24624f0 off= -4  fn=0x210924 size=37    covered=True  
+  0x2114a4 ref 0x24624f0 off= -4  fn=0x2111f0 size=186   covered=False 
+  0x21178c ref 0x24624f0 off= -4  fn=0x2114d8 size=186   covered=False 
+  0x211930 ref 0x246250e off=+26  fn=0x2117c0 size=699   covered=True  
+  0x2119c8 ref 0x246250e off=+26  fn=0x2117c0 size=699   covered=True  
+  0x211a84 ref 0x2462530 off=+60  fn=0x2117c0 size=699   covered=True  
+  0x211b44 ref 0x2462531 off=+61  fn=0x2117c0 size=699   covered=True  
+  0x211c08 ref 0x2462532 off=+62  fn=0x2117c0 size=699   covered=True  
+  0x211ccc ref 0x2462533 off=+63  fn=0x2117c0 size=699   covered=True  
+  0x2124fc ref 0x24624f0 off= -4  fn=0x212338 size=204   covered=False 
+  0x2127b8 ref 0x24624f0 off= -4  fn=0x212668 size=901   covered=False 
+  0x213454 ref 0x2462506 off=+18  fn=0x212668 size=901   covered=False 
+  0x2135c0 ref 0x24624f0 off= -4  fn=0x21347c size=210   covered=False 
+  0x213908 ref 0x24624f0 off= -4  fn=0x2137c4 size=210   covered=False 
+  0x213c4c ref 0x24624f0 off= -4  fn=0x213b0c size=94    covered=False 
+  0x2148f8 ref 0x24624f8 off= +4  fn=0x214400 size=346   covered=True  
+  0x214b38 ref 0x2462504 off=+16  fn=0x214a44 size=113   covered=False 
+  0x214cfc ref 0x2462504 off=+16  fn=0x214c08 size=113   covered=False 
+  0x214ec0 ref 0x2462504 off=+16  fn=0x214dcc size=115   covered=False 
+  0x2150a4 ref 0x2462504 off=+16  fn=0x214f98 size=165   covered=False 
+  0x2154b4 ref 0x2462504 off=+16  fn=0x21522c size=328   covered=False 
+  0x215570 ref 0x2462504 off=+16  fn=0x21522c size=328   covered=False 
+  0x2157a4 ref 0x2462504 off=+16  fn=0x21574c size=67    covered=False 
+  0x215844 ref 0x2462504 off=+16  fn=0x21574c size=67    covered=False 
+  0x216960 ref 0x24624f0 off= -4  fn=0x21692c size=39    covered=True  
+  0x216de0 ref 0x24624f0 off= -4  fn=0x216dac size=86    covered=False 
+
+Callee census of 0x1db0ec (16494 insns):
+  0x1a718c x162 size=6    covered=False
+  0x1d2554 x3   size=159  covered=False
+
+JNI-reachable callees: 0

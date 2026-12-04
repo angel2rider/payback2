@@ -1096,6 +1096,27 @@ Notes that matter for anyone extending this:
   arrives at that instruction during the profiled content. The gate is upstream state inside the
   caller (for 0x1db0ec already shown to be a count>=1 list that is empty at boot and at menu), not
   the callee's own code.
+- **STAGE D9b: 0x1db0ec IS NOT ANDROID GLUE - CALLEE CENSUS SETTLES THE 10.5% QUESTION.**
+  The largest uncovered function in the engine (16,494 insns, 10.5%) trips my Android-only
+  instinct because its body references "Native" six times. A callee census falsifies that:
+      0x1db0ec calls exactly 2 functions in its entire body
+          0x1a718c  x162  6 insns    (covered=False but trivially a setter: mov w8,#0x18; adrp/add
+                                       0x19e8d60; umaddl x8,w0,w8,x9; str wzr,[x8,#4]; ret)
+          0x1d2554  x3    159 insns
+          JNI-reachable callees: 0
+  No Java_*, no JNI*, no jni* target anywhere. "Native" is DATA NAMING inside the merge, not a
+  binding table. So 0x1db0ec is self-contained engine logic (SETTINGS_MergeSaveBuffer) and belongs
+  in PATH-NOT-YET-REACHED, not Android-only. That reclassifies 10.5% of the engine on hard evidence
+  rather than on the smell of a string. tools/cover/gate_24624f4.txt records the census.
+- **The gate is a struct, not a list - and it is half-covered.** Every instruction referencing
+  0x24624f4 (+/-64) is now enumerated: 46 references across ~20 functions. The layout reads as a
+  struct array at 0x24624f0 whose +4 field is a COUNT (the one that is 0 at boot and 0 at menu) and
+  whose +0x10..+0x33 are independent fields. Crucially the referencing set is already PART covered -
+  0x20e3a8 (1,496 insns, 11 refs), 0x2117c0 (699, 6 refs), 0x214400, 0x20fb08, 0x21692c, 0x210924,
+  0x20e230, 0x20d4c0 are all covered - while 0x1da5ac, 0x20d5e0, 0x2111f0, 0x2114d8, 0x212338,
+  0x212668, 0x21347c, 0x2137c4, 0x213b0c, 0x214a44, 0x214c08, 0x214dcc, 0x214f98, 0x21522c,
+  0x21574c, 0x216dac are not. So the struct is live and reachable; only the specific write that
+  raises the count is missing. That is a targeted state-drive, not a subsystem to implement.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
