@@ -527,6 +527,38 @@ Notes that matter for anyone extending this:
   sentinel bank. If x11 lands in a buffer the sink never reads, the fix is to point the
   sink at that buffer (permitted: engine's own data, engine's own arguments) rather than
   to synthesise anything.
+- **FIFTH correction: 0x131558 is a record RELEASE, not a mix destination.** Reading the
+  addressing above it rather than assuming:
+      0x13152c ldrsh w9,[x8]                ; w9 = *(i16*)0x3a7000  (count / high-water)
+      0x131530 cmp   w19,w9
+      0x131534 b.gt  skip                   ; index out of range -> skip
+      0x131540 add   x10,#0x7f0             ; records = 0x14057f0
+      0x131544 add   x11,x10,x11,lsl #6     ; rec = array + idx*0x40
+      0x131548 ldr   w12,[x11,#0x2c]!       ; w12 = *(u32*)(rec+0x2c)
+      0x13154c cmn   w12,#1
+      0x131550 b.eq  skip                   ; already -1 -> nothing to do
+      0x131558 str   w12,[x11]              ; *(u32*)(rec+0x2c) = -1  <- MARK SLOT FREE
+  So 0x1311b4 is RELEASE-voice, its x0 (0x4d, 0x58) is a RECORD INDEX, and
+  *(i16*)0x3a7000 = 88 is a COUNT/high-water mark - not "the last sound id", and 0x58 is
+  not a sound id either. Three claims retracted: "mix destination", "ids change with
+  gameplay", "struct tracks last id". The engine is not playing 1,634 voices; it is
+  RELEASING 1,634 records.
+- **A release implies an allocate - and the allocator is still unlocated.** Something must
+  write rec+0x2c to a real id (not -1) before release can do anything. That writer is now
+  the single most important unknown in item 1.
+- **NEW INSTANCE (no rebuild needed - static): the render kernel is COUNT-GATED and mixes
+  through a POINTER.**
+      0x130488 cmp  w8,#1
+      0x13048c b.lt  0x13074c               ; if (count < 1) SKIP ALL RECORD MIXING
+      0x130498 add  x10,#0x7f0              ; records = 0x14057f0
+      0x1304a0 ldr  x14,[x14,#0xf8]         ; x14 = *(u32*)0x38e0f8  <- mix target POINTER
+      0x1304a8 add  x11,#0x7f0              ; 0x14157f0
+  Two load-bearing consequences: (i) if w8 is 0, the kernel returns before mixing a single
+  record, which alone produces the observed all-zero out at a healthy pump rate; (ii) the
+  kernel's destination is NOT the literal 0x141dc42 the pump passes - it is dereferenced
+  from 0x38e0f8, so the buffer the pump reads and the buffer the kernel writes can differ
+  with no crash and no error. Both are measurable in one probe: capture w8 at 0x130488 and
+  compare *(u32*)0x38e0f8 against the pump's 0x141dc42.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
