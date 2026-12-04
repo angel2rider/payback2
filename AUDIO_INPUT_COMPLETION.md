@@ -1002,6 +1002,28 @@ Notes that matter for anyone extending this:
   functions of >= N instructions (222 counters at N=500 vs 4,808 at N=0). It isolates per-entry
   increment cost from globals-section growth without other changes. Default 0 reproduces the
   previous artifact exactly; unused so far because the A/B was confounded.
+- **STAGE D7: THE BASELINE REPRODUCES EXACTLY UNDER THE WORKING GUARD.**
+      guard: LIMIT=1200 tools/cover/kill_after.py node twoboot_full.mjs   ->  wall 943 s
+      fn 823/4808 = 17.1%   insn 284,372/675,875 = 42.1%
+      insn>=500 85/222 = 38.3% (55.4% of their insns)   insn>=2000 25/40 = 62.5% (73.0%)
+  Byte-identical to the figure measured before any of the timeout confusion, so 42.1% is a REAL
+  reproducible measurement and not an artifact of a stalled or truncated run. That closes the doubt
+  I opened in D5: the number was never wrong, only the timing story around it was. Throughput here
+  is genuinely poor (943 s for a two-boot session) because the user's own Chrome holds ~21
+  renderers and keeps load near 4.5; that is the environment, not the port.
+- **STAGE C/E ACCOUNTING, now a committed artifact with names and evidence.**
+  tools/cover/bucket_report.md holds every uncovered function >= 500 instructions, derived from the
+  engine's own 2,532 symbols rather than neighbouring strings:
+      unnamed-engine-body   fn 125  insns 156,309
+      photon-networking     fn   4  insns   5,063
+      crypto-tls            fn   4  insns   4,236
+      jni-android-bridge    fn   2  insns   1,462
+      opus-codec            fn   1  insns   1,042
+      engine-cxx-named      fn   1  insns     552
+      total                 fn 137  insns 168,664
+  The honest reading: 92.7% of the remaining large-function instructions have NO symbol, so the
+  bulk of the work is the unnamed engine body, not any identifiable library. Photon's 1,297-function
+  family contributes only 4 functions here because the rest are small.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
