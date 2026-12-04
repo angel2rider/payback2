@@ -276,3 +276,42 @@ subsystem the port does not implement (81 CHAIN fn / 97,863 insns = 14.5 points)
 NEXT: D9h - take the largest HOT row with NO Android marker (candidates: 0x1518a0 2,449 insns,
 called from 0x1b2284; 0x264c9c 1,628; 0x134d78 1,452) and read the branch condition at its call site
 in the loader, then attempt the exact asset/menu that satisfies it and re-measure.
+
+
+## D9h: the largest HOT rows are a BIT-PACKED SAVE SERIALIZER. The port has never written a save.
+Took 0x1518a0 (2,449 insns, HOT, called from covered 0x1b2284 at 0x1c0140 / 0x1c081c / 0x1c2148 and
+from uncovered 0x151624) and read both its body and its call sites.
+
+WHAT IT IS - bitstream writer, from the code itself:
+    0x1518a0  ldrb   w10, [x0]
+    0x1518a4  adrp   x8, #0x1569000
+    0x1518ac  str    x1, [x8, #0xa60]        <-- current output byte pointer
+    0x1518b0  and    w11, w10, #1            <-- take one bit
+    0x1518b8  strb   w11, [x1]
+    0x1518c8  cmp    w13, #7                <-- bit index within the byte
+    0x1518d0  b.lt   #0x1518ec
+  opcode histogram over 2,449 insns: ldrb 166, strb 120, ubfx 91, orr 119, lsl 119, cbz 119 - the
+  signature of a bit packer, not of generic engine logic. Call sites build a byte struct on the stack
+  (uzp1 + strb/strh runs) and then bl into it.
+
+WHO ELSE TOUCHES ITS STATE - decisive, and it makes this a self-contained subsystem:
+  references to the writer globals 0x1569a60 / 0x1569a68:
+      0x1518a0  (the writer itself)
+      0x16282c  (1,372 insns, ALSO HOT)
+  references to the neighbouring slot 0x1569a6c:
+      0x165354, 0x17291c, 0x173c60 [COVERED], 0x18b968 [COVERED - the asset loader]
+So the bit-packed serializer is ONLY ever driven by functions that have never executed.
+
+WHY THIS IS THE MISSING PIECE, stated plainly: in D1 I made save persistence work by SEEDING a save
+file that the engine READS at boot ('/files/Backup.sav', gate 0xefd14). The engine has therefore
+never been asked to WRITE a save in this port. The save WRITE path is exactly this serializer. That
+is a real missing trigger, not a platform gate - and unlike photon/cloud/Android, it is something the
+port can produce, because it only needs persistent state to CHANGE while running.
+
+TRIGGER HYPOTHESIS (D9i): cause the engine to persist state after boot - finish/abandon a race with
+progress, buy an upgrade, or change a saved setting - and the bit writer should fire. Expected yield
+at minimum 0x1518a0 + 0x16282c = 3,821 insns (0.57%), plus any packing helpers they pull in.
+
+HONESTY NOTE: this is a hypothesis derived from code shape plus the global-reference map, not yet a
+measurement. I am recording it as such, and D9i measures it. If the bit writer does not fire on a
+state change, the hypothesis is wrong and I will say so.
