@@ -1024,6 +1024,17 @@ Notes that matter for anyone extending this:
   The honest reading: 92.7% of the remaining large-function instructions have NO symbol, so the
   bulk of the work is the unnamed engine body, not any identifiable library. Photon's 1,297-function
   family contributes only 4 functions here because the rest are small.
+- **STAGE D8: UNRESOLVED, AND I AM RECORDING THE FAILURE RATHER THAN A STORY ABOUT IT.**
+  Built the light instrument (`PB_CFG_COVER_MIN=500`, 222 counters, 22,279,067 B vs full
+  22,320,591 B - 41,524 B of increments genuinely removed, build rc=0) and ran the same two-boot
+  script under the working guard:
+      LIMIT=1200 kill_after.py node ab_run.mjs   ->  wall 902 s, NO "^T_" lines, NO hits file
+  The leg produced nothing at all, so the instrumentation-weight question is still OPEN. The
+  hypothesis I wanted to test - that the light instrument runs further and faster for the same
+  coverage - is untested. Note the confound I do NOT get to dismiss: 902 s is almost exactly the
+  full instrument's 943 s, so if the run failed at boot the wall time proves nothing either way.
+  Next attempt must capture the child's FULL stdout/stderr to a file instead of a grep pipeline;
+  the grep is why I cannot say whether this was a boot failure, a navigation timeout, or a crash.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
