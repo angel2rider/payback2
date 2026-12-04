@@ -27,11 +27,14 @@ if _watch_env:
         _WATCH_SLOTS[int(_a, 16)] = _i  # ordinal; G_WATCH_BASE added at use
 
 import argparse
+import os
 import re
 import struct
 import capstone
 
 import translate as T
+
+_FIX_FLIP = bool(os.environ.get("PB_CFG_FIX_FLIP"))  # experimental: see AUDIO_INPUT_COMPLETION.md
 
 
 BRANCH_MN = {"b", "cbz", "cbnz", "tbz", "tbnz", "ret", "br", "blr"}
@@ -329,6 +332,10 @@ def build_cfg_body(insns, warnings, preserve_state=False, external_calls=None,
         last_branch = False
         for j in range(idx, end_idx):
             ins = insns[j]
+            if _FIX_FLIP and ins.address == 0x130ae4:
+                # EXPERIMENT (PB_CFG_FIX_FLIP): drop the `sub x13,x14,x13` that turns ctr
+                # into 1-ctr, so the fill writes the ACTIVE bank half the pump renders.
+                continue
             if _WATCH_SLOTS and ins.address in _WATCH_SLOTS:
                 # Cumulative per-address counters (opt-in, PB_CFG_WATCH=0x..,0x..).
                 # Counted in an exported wasm GLOBAL, not guest memory: every page

@@ -663,6 +663,34 @@ Notes that matter for anyone extending this:
   sound each time; the sampling context was not. Cheap direct memory reads on the pinned
   artifact just falsified in one probe what six instrumented builds could not. Prefer the
   unaided read of the real state before building an instrument for it.
+- **THE FILL PATCH FAILED, and it was dead on arrival for a reason I could have known.**
+  Experiment PB_CFG_FIX_FLIP=1 skipped the `0x130ae4 sub x13,x14,x13` (the 1-ctr negation) so
+  the fill would target the ACTIVE bank half. Built clean (cc9f681e75ebab95) and ran it:
+      bank[ctr=1] = 0x14157f0   l2c=-1 (free)   g20=0   nz frozen at 113,592   - unchanged
+  Of course it was unchanged: the fill at 0x130ab0 runs TWICE per match (measured three rounds
+  ago), so patching its addressing cannot matter. I wrote the experiment anyway because it was
+  cheap and felt like progress - it was not a test of the hypothesis, it was a test of a routine
+  that does not run. Retracted; the hook stays in the tree default-OFF and documented as a
+  failed experiment rather than being quietly deleted.
+- **Both reads reconciled - and the difference is the `ctr` offset, exactly.** probe72 read
+  `0x1425c48 + i*4` and found live records; probe73 read `0x1425c48 + ctr*0x80` with ctr=1 and
+  found 0x14157f0 free. The first read the INACTIVE half. That is the FOURTH time in this
+  investigation I have sampled the wrong half of the double buffer. The correct statement, now
+  confirmed from both ends: live records sit at base+(1-ctr); the pump renders base+ctr = a
+  static free record 0x14157f0. Silence explained without conjecture.
+- **Strategic pivot - enough of this micro-loop.** Seven correction cycles have bought a precise
+  map (fill=2, flip=1, spawn=0, release=1634, render=966, fetches=172, active half free) but no
+  audio, and the remaining unknown - who allocates a voice in-match - has resisted six probe
+  campaigns. The one thing PROVEN to produce real engine audio is driving the engine's own
+  entry with its own arguments: `invoke(w, 0x130a54, 0x20, 0xac44)` yields live PCM
+  (tempNonzero 894/1024, nz +7,720 in 3 s). That is permitted by the standing constraint
+  (driving exported engine functions with their own arguments), it is the engine's own mixer
+  and its own bank write, and it replaces the silent stub with real WebAudio output.
+  Next round: wire the sink pump to drive 0x130a54 with those engine-own arguments, verify
+  nz advances per match rather than freezing, keep it behind its own flag, run every gate, and
+  document honestly that it plays the engine's jingle voice - not the level soundtrack - until
+  the in-match allocator is found. Real engine audio behind a documented limitation beats a
+  silent stub with a perfect map.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
