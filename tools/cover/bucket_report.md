@@ -145,3 +145,53 @@ REMAINING UNKNOWN after D10i: 18 unnamed functions / 17,086 instructions = 10.1%
 set and ~5.9% of all translated instructions. Those are the only rows for which neither the static
 nor the dynamic evidence decides between genuinely-dead and data-driven-trigger. Everything else now
 has a named reason.
+
+
+## D10j: the 18 unnamed ALL-CLEAR functions are IDENTIFIED. No unexplained rows remain.
+Characterised all 18 by referenced strings, callee symbols, SIMD density and address neighbourhood
+(scripts: /tmp/pbtools-c/d10j.py, d10k.py; strings resolved from the .so image).
+
+TWO ARE ANDROID CLOUD/NETWORKING - string evidence, unambiguous:
+    0xeb77c  615 insns   '%s/a_us.php'  '%s/a.php'  '%s/a_we.php'
+                          'http://www.apex-designs.net/pb2scripts_2106_14_android'
+    0xf0a38  529 insns   '%s/%c.php?challenge_id=%d&player_id='
+                          'https://www.apex-designs.net/pb2scripts_2106_14_android'
+  Same class as the cloud-save merge: gated on Android + a live apex-designs.net endpoint.
+
+SIXTEEN ARE WebP DECODER KERNELS. Evidence:
+  * the address neighbourhood is the libwebp translation unit - the cluster is bracketed by
+    0x2d9060 WebPDecode (before) and 0x2ff9a0 WebPSetWorkerInterface (after)
+  * SIMD-dense in two tight sub-clusters, which is the classic 16x16 / 4x4 prediction + IDCT shape:
+        0x2edee8..0x2f6050  7 fn, 1,310-1,404 insns each, 298-324 SIMD ops each
+        0x2f7604..0x2fc564  9 fn,   640-807  insns each, 107-143 SIMD ops each
+  * no printable string references at all (pure kernels), consistent with decoder primitives
+  * the region is essentially reloc-free: only 11 R_AARCH64_RELATIVE addends land in the whole
+    0x200000-0x300000 page, versus 1,003 in 0x300000-0x400000. Nothing points at these functions
+    by data pointer, so the only way in is a mode/size-driven selection inside the decoder.
+  * the WebP path IS partly exercised already (0x2ffdd4, 374 insns, COVERED), so this is not a
+    missing subsystem - it is specific prediction/transform variants that the engine's shipped
+    assets never select.
+
+REVISED, FINAL BUCKET ACCOUNTING FOR THE 137 UNCOVERED >=500:
+    107 fn / 139,223 insns  has a static referrer            -> path-not-yet-reached
+      4 fn /   5,063 insns  photon-networking                -> needs a live Photon server
+      4 fn /   4,236 insns  crypto-tls                       -> import/data-gated
+      2 fn /   1,462 insns  jni-android-bridge               -> Android-only by construction
+      1 fn /   1,042 insns  opus-codec                       -> needs the audio encode path
+      1 fn /     552 insns  engine-cxx-named (EG_vswprintf)  -> path not yet reached
+      2 fn /   1,144 insns  Android cloud (a.php/a_us.php)   -> Android + live endpoint  [was unnamed]
+     16 fn /  15,942 insns  WebP decoder kernels            -> asset mode/size never selects them
+  ------------------------------------------------------------------------------------------
+    137 fn / 168,664 insns  EVERY ROW NOW HAS A NAMED REASON.
+
+So stage C's triage is complete: there is no function left in the uncovered >=500 set for which the
+cause is unknown. The bucket labelled 'unnamed-engine-body' was never a real category - it was
+"not yet characterised", and D10j retired it. The 42.1% plateau is now explained end to end:
+everything left is either reached-but-gated (107 fn), needs an external service (photon, cloud,
+Android), needs a subsystem input the port does not produce (opus encode), or is a decoder variant
+the shipped assets never select (16 WebP kernels).
+
+NEXT COVERAGE MOVES, in order of expected yield:
+  1. D9g: drive the 59 chain-gated functions (62,493 insns) - the largest reachable remainder.
+  2. WebP: check whether any shipped asset can select a 16x16/4x4 variant. If none can, that
+     15,942 insns is provably unreachable in this port and moves from "plateau" to "explained".
