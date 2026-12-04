@@ -138,3 +138,31 @@ case. Next step is a minimal fixture, not another probe run:
   - assert indw_total == 1 and indw_<that target> == 1.
 Only after that fixture passes is a session-wide zero on the 40 worth anything. Until then the status
 of the 40 remains UNKNOWN - no reading so far (0/33, 0/46, or either constant) bears on it.
+
+
+## D10f: MINIMAL FIXTURE - THE MECHANISM IS VALIDATED. And it exposes how to read the session data.
+Built a two-instruction fixture instead of another 8-minute session: guest 0x1000 = `movz x1,#0x1040;
+br x1`, guest 0x1040 = `ret`, translated with internal_calls + dense_dispatch + scene_abi, watching
+exactly 0x1040 (tools/cover/fx_run.mjs instantiates it in node with env.host_call/yield/memory stubs).
+
+POSITIVE CASE (watch 0x1040, the true target):
+    after: indw_total 2, indw_1040 2, tmin 0x1040, tmax 0x1040   -> FX_PASS
+NEGATIVE CONTROL (watch 0x2000, which is never targeted):
+    after: indw_total 2, indw_2000 absent, tmin 0x1040, tmax 0x1040  -> FX_FAIL (as required)
+So: the per-target compare-and-increment DOES fire on a known-reached target, and indw_tmin/tmax
+report the true branch target. The instrument is sound in principle.
+
+TWO ARTIFACTS TO CORRECT FOR, both measured here rather than guessed:
+1. DOUBLE COUNTING: one `br` produced counter 2. Magnitude is ~2x; presence/absence is unaffected.
+   So per-target counters may be read as "was it ever a target", not as an exact call count.
+2. indw_first (measured inside the dispatcher) reported 0x1000 - the CALLING function's own start
+   address - not the target 0x1040. That is the concrete reason the dispatcher-capture numbers were
+   meaningless, and it tells me what local 0 actually holds there.
+
+STILL UNRECONCILED: in the real session run with this same emission-site code, indw_tmin ==
+indw_tmax == 0x78010028 over 307,781 transfers, whereas the fixture correctly reports 0x1040.
+Same instrument, opposite behaviour, so the difference is in the real module's operand form (the
+target register is not where the fixture's is), not in the counter machinery. Until that is
+explained, session-wide per-target zeros remain UNUSABLE. Next: run the fixture through the real
+module path - pick a br/blr site in libpayback2.so reached early (e.g. inside the boot FDE), watch
+its single target, and assert it fires before scaling to the 40.
