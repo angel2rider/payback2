@@ -20,7 +20,7 @@ threads (tools/cover/indwatch_probe.mjs).
 Verified: 33 `indw_` exports present in the built wasm (section-7 parse, not assumed);
 scene.wasm cmp-identical to /tmp/pbtools/scene_pinned_backup.wasm after every swap.
 
-## First measurement: 0 / 33, through a real played match
+## Second measurement WITH positive control: instrumentation proven live, targets never dispatched
     boot   presents 26  gameCount -1  indw_hit 0
     menu   presents 75  gameCount -1  indw_hit 0
     match  presents 234 gameCount 19  indw_hit 0
@@ -39,3 +39,34 @@ scene.wasm cmp-identical to /tmp/pbtools/scene_pinned_backup.wasm after every sw
 => Today's honest statement is only: "the instrumentation exists, is built into a probe wasm, is
 observable from JS, and reported zero hits for 33 targets in one played session." It is NOT yet
 "the 40 are dead."
+
+
+## D10b: THE CONTROL I WAS MISSING - and it cuts both ways
+Added a dedicated unconditional counter (indw_total) incrementing on EVERY dispatcher entry, exported
+alongside the per-target counters. One clean played session:
+
+    phase   presents  gameCount  indw_total   indw_hit (of 46 watched)
+    boot          26         -1       24,930    0
+    menu          74         -1       33,085    0
+    match        241         29      131,223    0
+    played       295         44      221,022    0
+
+TWO conclusions, both load-bearing:
+1. THE INSTRUMENTATION IS LIVE. 221,022 dispatcher entries were counted, so indw_hit=0 is a real
+   observation, not silence. That was the whole point of the control and it now holds.
+2. MY CONTROL ADDRESSES WERE BADLY CHOSEN. The 6 controls were "covered functions with zero bl
+   callers" (0x267558 700, 0x2777c0 572, 0xf9298 451, 0x31c908 396, 0x229688 384, 0x1047ac 376) -
+   these CAN only be entered non-directly, so I expected them to fire. They too read 0. Therefore
+   the guest-address dispatcher is NOT the only non-direct entry path: those 6 must arrive by some
+   other route (a tail `b` into a translated body, the host_call fallback taken when
+   callee_for(None) != dispatch_index, or a host-side call_guest from JS).
+
+## What this does and does not establish for the 40
+ESTABLISHED: in one full played session the dispatcher executed 221,022 times and never once
+received any of the 46 watched addresses as a target.
+NOT ESTABLISHED: that the 40 are unreachable. Since even my known-only-indirect controls did not
+appear there, the dispatcher is demonstrably not the complete indirect frontier. The 40 could still
+be entered through the host_call fallback path, which this build does not instrument.
+NEXT: instrument the br/blr -> env.host_call fallback (target in x0, c != dispatch_index) with the
+same compare-and-increment, then re-run. Only when the control fires non-zero is a zero on the 40
+worth anything.

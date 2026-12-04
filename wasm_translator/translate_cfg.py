@@ -26,6 +26,16 @@ if _watch_env:
     for _i, _a in enumerate(x for x in _watch_env.split(",") if x.strip()):
         _WATCH_SLOTS[int(_a, 16)] = _i  # ordinal; G_WATCH_BASE added at use
 
+# PB_CFG_INDWATCH="0xaddr,..." counts how often the guest-address dispatcher is
+# entered with that exact target - i.e. reaches a function through `br`/`blr`
+# (indirect dispatch) rather than a direct `bl`.  This is the only way to tell
+# "dead in the original" from "reached by dispatch we cannot see statically".
+_INDWATCH_SLOTS = {}
+_ind_env = __import__("os").environ.get("PB_CFG_INDWATCH")
+if _ind_env:
+    for _i, _a in enumerate(x for x in _ind_env.split(",") if x.strip()):
+        _INDWATCH_SLOTS[int(_a, 16)] = _i
+
 import argparse
 import os
 import re
@@ -506,6 +516,28 @@ def build_cfg_body(insns, warnings, preserve_state=False, external_calls=None,
     return T.uLeb(len(body)) + body, nblocks
 
 
+G_INDWATCH_BASE = 1200  # PB_CFG_INDWATCH counters (one i64 global each)
+
+
+def _indwatch_prologue():
+    """WASM: count every dispatcher entry, then per-target hits.
+
+    The total is the positive control: without it a zero per-target count is
+    indistinguishable from "the dispatcher was never entered".
+    """
+    out = bytearray()
+    _tg = G_INDWATCH_BASE + len(_INDWATCH_SLOTS)   # dedicated total slot
+    out += bytes([0x23]) + T.uLeb(_tg) + T.i64const(1) + bytes([0x7c, 0x24]) + T.uLeb(_tg)
+    for addr, i in sorted(_INDWATCH_SLOTS.items()):
+        gi = G_INDWATCH_BASE + i
+        out += bytes([0x20, 0]) + T.i64const(addr) + bytes([0x51])   # addr == target
+        out += bytes([0x04, 0x40])                                   # if
+        out += (bytes([0x23]) + T.uLeb(gi) + T.i64const(1) +
+                bytes([0x7c, 0x24]) + T.uLeb(gi))                    # counter += 1
+        out += bytes([0x0b])                                         # end if
+    return bytes(out)
+
+
 def build_dispatch_body(entries):
     """dispatch(addr, x0..x7) -> i64: table-driven guest call router.
 
@@ -517,6 +549,8 @@ def build_dispatch_body(entries):
     out = bytearray()
     for i in range(8):                     # x0..x7 = incoming args
         out += bytes([0x20]) + T.uLeb(i + 1) + T.reg_set(i)
+    if _INDWATCH_SLOTS:
+        out += _indwatch_prologue()
     out += bytes([0x02, 0x40])             # block (common return point)
     for addr, fidx in entries:
         out += bytes([0x20, 0]) + T.i64const(addr) + bytes([0x51])  # addr == entry
@@ -550,6 +584,8 @@ def build_dense_dispatch_body(n):
     out = bytearray()
     for i in range(8):
         out += bytes([0x20]) + T.uLeb(i + 1) + T.reg_set(i)  # x0..x7 = args
+    if _INDWATCH_SLOTS:
+        out += _indwatch_prologue()
     out += bytes([0x41, 0]) + bytes([0x21]) + T.uLeb(lo)    # lo = 0
     out += bytes([0x41]) + T.sLeb(n) + bytes([0x21]) + T.uLeb(hi)
     out += bytes([0x02, 0x40]) + bytes([0x03, 0x40])        # block + loop
@@ -699,6 +735,8 @@ def build_module(ranges, data, so=None, preserve_state=False,
         nglobals = max(nglobals, G_GUEST_PC + 1)
     if _WATCH_SLOTS:
         nglobals = max(nglobals, G_WATCH_BASE + 6 * len(_WATCH_SLOTS))
+    if _INDWATCH_SLOTS:
+        nglobals = max(nglobals, G_INDWATCH_BASE + len(_INDWATCH_SLOTS) + 1)
     g_cover = 0
     if _COVER:
         g_cover = max(nglobals, G_WATCH_BASE + 6 * len(_WATCH_SLOTS), G_GUEST_PC + 1) + 8
@@ -770,6 +808,9 @@ def build_module(ranges, data, so=None, preserve_state=False,
         add_export(b"get_fp_high_bits", 0, dispatch_index + 3)
         add_export(b"set_fp_high_bits", 0, dispatch_index + 4)
         add_export(b"guest_pc", 3, G_GUEST_PC)
+        add_export(b"indw_total", 3, G_INDWATCH_BASE + len(_INDWATCH_SLOTS))
+        for _a, _i2 in sorted(_INDWATCH_SLOTS.items()):
+            add_export(("indw_%x" % _a).encode(), 3, G_INDWATCH_BASE + _i2)
         for _a, _gi in sorted(_WATCH_SLOTS.items()):
             _s0 = G_WATCH_BASE + 6 * _gi
             add_export(("watch_%x" % _a).encode(), 3, _s0)

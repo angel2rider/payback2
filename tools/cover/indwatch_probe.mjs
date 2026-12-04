@@ -15,9 +15,9 @@ const read = async (tag) => {
     const iw = await withTimeout(page.evaluate(() => { const th = window.__PB_STATIC.runtime.threads, agg = {};
       for (const t of th.all()) { const raw = t.raw || {}; for (const k in raw) { if (!k.startsWith("indw_")) continue;
         let x = 0; try { x = Number(raw[k].value); } catch (_) {} if (!(k in agg) || x > agg[k]) agg[k] = x; } }
-      const hit = {}; for (const k in agg) if (agg[k] > 0) hit[k.slice(5)] = agg[k];
-      return { n: Object.keys(hit).length, hit }; }), 15000, "indw");
-    log("M " + JSON.stringify({ tag, ...v, indw_hit: iw.n, indw: iw.hit }));
+      const hit = {}; let total = 0; for (const k in agg) { if (k === "indw_total") { total = agg[k]; continue; } if (agg[k] > 0) hit[k.slice(5)] = agg[k]; }
+      return { n: Object.keys(hit).length, hit, total }; }), 15000, "indw");
+    log("M " + JSON.stringify({ tag, ...v, indw_total: iw.total, indw_hit: iw.n, indw: iw.hit }));
   } catch (e) { log("M_ERR " + tag + " " + (e && e.message || e)); }
 };
 try {
