@@ -405,6 +405,25 @@ Notes that matter for anyone extending this:
   0x1405850 with -1). Since ctr never flips, 0x130a00 is predicted to execute
   ZERO times in-match. If that holds, the defect is a skipped reset call, and the
   hunt moves to 0x192bcc's caller chain rather than to the mixer itself.
+- **CORRECTION to the flip claim above.** "The flip never executes" is too strong.
+  Counted with the global instrumentation: 0x130984 (stop-all) = 1, 0x1309f0
+  (the flip) = 1, 0x130ab0/0x130b08 (fill + its store) = 2, while the spawner
+  0x1311b4 = 1,274 and the pump holds 43/s. The flip runs ONCE at entry, before the
+  600-sample window opened, which is exactly why that window saw ctr already at 1
+  and zero transitions. The conclusion (active bank is stale) survives; the wording
+  does not, and is fixed here.
+- **The sharper fact is the ratio: 1,274 spawns vs 2 fills.** Voices are created in
+  the record array but almost never promoted into the channel bank. nz rises to
+  107,454 during entry (the jingle) and is then frozen for the whole match at 43/s
+  of healthy pump activity. So the missing step is not the flip and not the mixer:
+  it is that spawn does not drive fill.
+- **Two probe-harness traps hit and fixed this round, both mine:**
+  (a) I read `raw["watch_"+a]` behind `if (g)`, so a MISSING export reported 0 and I
+      briefly believed the render call site never ran. `strings scene.wasm | grep -c
+      watch_` is now the mandatory precondition before trusting any counter.
+  (b) My probe raced a background build and measured the pinned artifact instead of
+      the instrumented one - every counter read 0 for that reason alone. Now: wait
+      for the build job, verify the hash AND the exports, then probe.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
