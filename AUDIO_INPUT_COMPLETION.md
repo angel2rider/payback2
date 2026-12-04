@@ -912,6 +912,30 @@ Notes that matter for anyone extending this:
   ~40-50 click sessions always completed, puts the practical bound at a few dozen interactive steps
   per session. Every probe from here on is budgeted small and forced to dump coverage before it
   exits, so a stall costs a step rather than a round.
+- **HARNESS "HANG" ROOT-CAUSED - it was never the probe.** All three stalls share one cause:
+  `timeout` kills the node driver, but the chromium child it spawned INHERITS the stdout pipe, so
+  bash blocks waiting for EOF that the orphan still holds. The script had finished each time; one
+  killed round even printed `ONE {"covered":348,...}` afterwards. Two consequences, both now
+  procedure: (1) run driver output to a FILE, never through a pipe that bash waits on, and reap
+  chromium with pkill in the same command; (2) a runner whose wrapper can outlive its child must
+  write its results to disk incrementally, because the shell's liveness says nothing about the
+  work. Machine load average was 6.38 during these rounds, which is why a boot+3-action session
+  took ~15 min.
+- **THE FRONTIER, which is the real roadmap and costs no sessions.** Uncovered functions with at
+  least one COVERED direct `bl` caller: 464 functions / 75,309 instructions = 11.1% of the engine,
+  one direct call away from code that already runs. This is a much better target list than the
+  family buckets because nothing here needs new content, only one satisfied branch. Largest:
+      0x1db0ec 16,494  0x1518a0 2,449  0x188b48 1,961  0x132b0c 1,776
+      0x264c9c  1,628  0x134d78 1,452  0x16282c 1,372  0x193f90 1,219
+- **0x1db0ec's door is EXACT and it is not a Java-only path.** The earlier "no static callers ->
+  JNI platform bucket" reading was wrong for this function: it has a covered caller, 0x20d4c0
+  (72 insns), which at 0x20d588 calls it inside a loop:
+      count = *(u32*)(0x2462000+0x4f4); if (count < 1) goto 0x20d5b4;   <- the early-out we take
+      for each i: match = cmp(0x378b00, ...); if (match) 0x1db0ec(buf, entry+8, len-8, w3, w4)
+  So SETTINGS_MergeSaveBuffer runs once the engine has ENTRIES in the list at 0x24624f4. The
+  remaining work is to populate that list, not to fake a JNI call. Photon by contrast genuinely
+  has zero covered callers (1,297 functions, 49,209 insns) - it is entered through indirect
+  dispatch only, so it needs the multiplayer UI path.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
