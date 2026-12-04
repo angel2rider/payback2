@@ -383,6 +383,28 @@ Notes that matter for anyone extending this:
   overwritten the artifact; rebuilt default and verified byte-identical again
   (IDENTICAL_TO_PINNED, 6543e22b250dc554). Any probe round that rebuilds must end with
   this check.
+- **ROOT CAUSE CHAIN CLOSED (measurement, not theory).** The audio module uses a
+  strict fill/flip double buffer:
+    fill  (0x130ab0): `ldrsh x13,[0x1425d48]` -> `x13 = 1-ctr` ->
+          `x15 = base + (1-ctr)*0x80` -> stores the record pointer there
+    flip  (0x1309f0): inside 0x130984 (stop-all): fills BOTH buffers with the
+          sentinel 0x1415bf0 via `dup v0.2d`, zeroes lens, then `strh w9,[#0xd48]`
+          with `w9 = 1-ctr`
+    render(0x130848): `x1 = base + ctr*0x80`
+  Measured in a clean 10 s match window, rAF sampling every frame: **ctr = 1 for
+  600/600 samples, 0 flips**. So fill writes the INACTIVE buffer, the flip never
+  executes, and render keeps reading the stopped/sentinel buffer -> out stays 0.
+  That is the silence, end to end, with no remaining conjecture at this level.
+- **The 10-fold alias explained (and it is not a bug).** Entries 2-11 all reading
+  0x1415bf0 is exactly the stop-all sentinel: `0x1309a8 add x10,#0xbf0;
+  0x1309b0 dup v0.2d,x10`, then 8 stores of 0x20 bytes per buffer. My earlier
+  "aliased = translation arithmetic bug" reading was wrong and is retracted.
+- **Falsifiable prediction for the next probe.** The flip is only reached from
+  0x130984, whose callers are 0x130a08 (inside 0x130a00), 0x130b8c, 0x190078,
+  0x192a48, 0x192b90. 0x130a00 is the audio RESET (calls stop-all, then re-seeds
+  0x1405850 with -1). Since ctr never flips, 0x130a00 is predicted to execute
+  ZERO times in-match. If that holds, the defect is a skipped reset call, and the
+  hunt moves to 0x192bcc's caller chain rather than to the mixer itself.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
