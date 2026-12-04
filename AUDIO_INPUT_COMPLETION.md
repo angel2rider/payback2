@@ -975,6 +975,33 @@ Notes that matter for anyone extending this:
   and the plateau conclusion from stage B inherits that doubt. Saying so is the point: a measurement
   instrument that perturbs what it measures invalidates itself, and right now I cannot separate
   "unreached content" from "stalled instrument".
+- **STAGE D6: THE REAL ROOT CAUSE, MEASURED. `timeout` IS A NO-OP ON THIS HOST.**
+      $ timeout -s KILL 3 sleep 20   ->  rc=137, elapsed 903 s
+  The duration is accepted and then never enforced; the rc=137 only appeared because I killed the
+  job by hand. This single fact retro-explains EVERY stall in this session. My wrappers were
+  `timeout 200/420/900 node ...`; none of them ever fired, so each run continued until it either
+  finished naturally or a spinning guest held the tab forever. The "third hang in four rounds",
+  the click-flow stalls, the 55-minute long sweep - all of them are a driver running unbounded
+  behind a watchdog that wasn't watching. I spent rounds blaming clicks, then blaming the
+  instrument, and never once tested the thing doing the killing.
+  Fix, verified: `tools/cover/kill_after.py` spawns the child in its own session and SIGKILLs the
+  whole process GROUP, so chromium dies with it. An in-process timer cannot substitute - a
+  synchronously spinning guest blocks the event loop that would run it.
+      $ LIMIT=3 python3 tools/cover/kill_after.py sleep 20  ->  rc=137 after 3 s
+- **RETRACTED AGAIN: "the instrumented build stalls" is NOT established (my last round's D5).**
+  That claim rested on an A/B run under the broken timeout, so the runs were unbounded and the
+  comparison was never controlled. Under the working guard the picture inverts: PINNED idle itself
+  crawled - presents 26 -> 464 -> 1114 -> 1402 while the driver's own waits ballooned from 27 s to
+  939 s between samples - and the instrumented leg failed to navigate at all within 30 s. Host
+  throughput varies by roughly 100x between rounds, so any verdict conditioned on wall time is
+  confounded. What is still true and unaffected: the instrument's global layout is clean (cov_* at
+  114..4921, reserved 103-105 untouched), and the 42.1% baseline came from a session that completed
+  normally (presents 1368), so the number stands as measured - but "plateau" remains unproven
+  rather than disproven, and I will not re-assert either story without a guarded A/B.
+- **Instrument bisect knob, built and default-OFF.** `PB_CFG_COVER_MIN=N` instruments only
+  functions of >= N instructions (222 counters at N=500 vs 4,808 at N=0). It isolates per-entry
+  increment cost from globals-section growth without other changes. Default 0 reproduces the
+  previous artifact exactly; unused so far because the A/B was confounded.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the

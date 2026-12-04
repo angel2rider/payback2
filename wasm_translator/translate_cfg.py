@@ -40,6 +40,10 @@ _FIX_FLIP = bool(os.environ.get("PB_CFG_FIX_FLIP"))  # experimental: see AUDIO_I
 # Guest memory cannot hold counters - the engine rewrites every page it touches - so the
 # counters live in globals and JS reads them through the export table.
 _COVER = bool(os.environ.get("PB_CFG_COVER"))
+# Bisect knob: only instrument functions at least this many instructions long.
+# 0 = every function. Lets us separate the per-entry increment cost from
+# globals-section growth without touching anything else.
+_COVER_MIN = int(os.environ.get("PB_CFG_COVER_MIN", "0"))
 _COVER_OUT = os.environ.get("PB_CFG_COVER_OUT")
 
 
@@ -716,7 +720,7 @@ def build_module(ranges, data, so=None, preserve_state=False,
                                   trap_unsupported=trap_unsupported,
                                   scene_abi=scene_abi, yield_import=scene_abi,
                                   switches=switches, islands=islands)
-        if _COVER:
+        if _COVER and len(insns) >= _COVER_MIN:
             body = _prepend_increment(body, g_cover + len(codes))
         codes.append(body)
         if stats_out is not None:
