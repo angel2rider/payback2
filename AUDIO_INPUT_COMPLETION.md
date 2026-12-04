@@ -1053,6 +1053,25 @@ Notes that matter for anyone extending this:
   ab_run.mjs crash on the FULL instrument too? If yes, the fault is in my new ab_run script or is
   generic flakiness; if no, PB_CFG_COVER_MIN=500 specifically destabilises the renderer, which
   would be a genuine instrument bug worth fixing rather than working around.
+- **STAGE D8c/D8d: THE A/B IS ANSWERED, AND MY LAST TWO FAILURE ATTRIBUTIONS WERE BOTH WRONG.**
+  The control leg completed cleanly (guard_rc=0, wall 421 s) but reported covered=83, which is
+  impossible for a 4,808-counter build - so the file labels were suspect, and they were exactly
+  BACKWARDS. Decisive check: global count and export count are IDENTICAL for both builds (4,922
+  globals, 4,808 cov_ exports) because PB_CFG_COVER_MIN removes INCREMENTS, not exports. Only SIZE
+  separates them, and it says:
+      22,320,591 B sha 7bfe45df  = FULL instrument (the 42.1% build)  -> now scene_full.wasm
+      22,279,067 B sha 0e05f40f  = LIGHT 222-counter build           -> now scene_light222.wasm
+  With canonical names the A/B finally holds, same script, same guard:
+      full  (MIN=0)    big 85/222  204-comp 209,338/378,002 = 55.4%   wall 943 s
+      light (MIN=500)  big 83/222           204,569/378,002 = 54.1%   wall 421 s
+      => 97.7% of the full instrument's big-function coverage at 2.24x the speed
+  Two big functions covered by full and not light: 0x10dbd0, 0x1afd0c.
+  **Retracting the crash attribution.** The round-9 target-closed crash and this round's clean
+  completion are THE SAME FILE (22,279,067 B). So `PB_CFG_COVER_MIN=500` does NOT destabilise the
+  renderer - that was flakiness under load, and I had queued a control specifically to avoid
+  asserting exactly this. The control earned its cost: it falsified my hypothesis instead of
+  confirming it. What the light instrument IS good for is throughput: 2.24x more content per round,
+  at a 0.9% (2-function) coverage cost, which is the right trade for stage B/D sweeps.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
