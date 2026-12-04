@@ -954,6 +954,27 @@ Notes that matter for anyone extending this:
   result is appended to disk incrementally AS IT IS PRODUCED - which is why this round still
   yielded the boot and menu rows above despite the stall. Data that reaches disk survives; data
   buffered in a pipe does not. That is now the standard for every probe.
+- **STAGE D5, AND A RETRACTION: CLICKS WERE NEVER THE PROBLEM. THE INSTRUMENTED BUILD STALLS.**
+  Last round I concluded "clicking is the fragile operation" after three stalls correlated with
+  click flows. That was wrong, and a controlled idle A/B settles it. Same page, same launch, same
+  harness, ZERO input, only the artifact differs:
+      pinned   idle: presents 1978 -> 2330   evalMs 1-14 ms   th=21   healthy for 16 min
+      instr.   idle: presents FROZEN at 183  evalMs 500-900 ms  th=8   nz 32,654 -> 63,278 climbing
+  The render thread stops presenting while the audio thread keeps producing nonzero PCM, so the
+  guest is not dead - the main loop has stalled. `th` differing (8 vs 21) says the two runs are not
+  even in the same engine state. The stalls I blamed on synthetic clicks were the instrumented
+  build stalling on its own; kb2's log makes this concrete - presents sat at 193 for ~10 min while
+  the driver was alive and stepping.
+  Ruled OUT as the cause: global-index collision. Parsing the instrumented module's sections gives
+  cov_* at global indices 114..4921, while G_TLS_BASE/G_SLICE_BUDGET/G_GUEST_PC are 103/104/105 -
+  4922 globals total, nothing overlaps.
+  **This matters for the number itself, not just for probes.** Every coverage figure reported so
+  far came from long sessions on this instrumented build. If it stalls at ~183 presents, then a
+  session that "plateaued" may have plateaued because the instrument stopped the engine, not
+  because the content ran out. The 42.1% figure is therefore a LOWER BOUND OF UNCERTAIN TIGHTNESS,
+  and the plateau conclusion from stage B inherits that doubt. Saying so is the point: a measurement
+  instrument that perturbs what it measures invalidates itself, and right now I cannot separate
+  "unreached content" from "stalled instrument".
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
