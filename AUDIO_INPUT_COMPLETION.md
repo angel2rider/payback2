@@ -1160,6 +1160,34 @@ Notes that matter for anyone extending this:
   .so: the Additional set is assets (glyphs, .amct textures, SoundData.dat, MapRoute.dat,
   charPresets.dat). There is no "Scripts/", no "*.pack", no "import" path. So the second data source
   is NOT a content file this port could add - it is data the Android wrapper supplies at runtime.
+- **STAGE D9e: CHAIN CLOSED. THE 10.5% IS CLOUD-SAVE MERGE, AND ITS PRODUCER IS NAMED BY ITS OWN LOG STRING.**
+  Reading 0x20d4c0 in full showed it is a DRAINER, not the door: it checks count, pops each entry
+  (size from 0x2461b98, data ptr from elem+0x2c8), calls 0x1db0ec, frees, and then RESETS the count
+  to 0. The producer had to be elsewhere, and the sizes array 0x2461b98 is referenced by exactly TWO
+  functions: the drainer and 0x20d5e0. That producer, disassembled:
+      lock; count = *(u32*)0x24624f4; if (count > 0xff) -> log ; if (!ptr) return;
+      if (size < 9) return; buf = malloc(size); memcpy; elem[count].data = buf;
+      sizes[count] = size; *(u32*)0x24624f4 = count + 1; unlock
+  Its ONLY caller is 0xefa38 = Java_..._PaybackActivity_GAME_MergeData. And the overflow message,
+  read straight out of the binary at 0x69c2b, names the function outright:
+      "PROFILE_QueueMergeCloudSavedData_WrongThread: merging too many cloud saves at once"
+  So the chain is closed end to end:
+      Android Java GAME_MergeData(byte[] data, int len)
+        -> 0xefa38 (JNI, 45 insns, uncovered, no browser equivalent)
+        -> 0x20d5e0 PROFILE_QueueMergeCloudSavedData  (malloc+memcpy, count++)
+        -> 0x20d4c0 (drain: call merge, free, count=0)
+        -> 0x1db0ec SETTINGS_MergeSaveBuffer (16,494 insns = 10.5%)
+  **VERDICT: cloud-save merge, reached ONLY from the Android import entry. There is NO native
+  producer anywhere in the binary.** That is why count is 0 in every state, which is exactly what
+  D9c measured (25/25 menu clicks + a full played match, g4=0 while sibling fields moved). The
+  classification is now ANDROID-ONLY on hard evidence rather than inference, and it also explains
+  the earlier contradiction: the drainer being covered is what put 0x1db0ec on the frontier.
+- **This is NOT a subsystem I should "implement" to move the number.** The honest options are only
+  two: (a) leave it bucketed Android-only, or (b) implement a REAL import feature in the port - a
+  file picker feeding genuine user-supplied save bytes through the engine's own producer - which is a
+  product feature, not a coverage trick. Supplying arbitrary bytes to 0x1db0ec would be exactly the
+  coverage inflation I ruled out. I am recording (a) as the Stage E accounting and (b) as an explicit
+  open product decision for the user, not something I will smuggle in as "coverage work".
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the

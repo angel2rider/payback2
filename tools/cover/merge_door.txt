@@ -10,3 +10,48 @@ Callees of the JNI import entry 0xefa38:
 Callees of 0x1db0ec itself (2 total):
   -> 0x1a718c x162 size=6     covered=False 
   -> 0x1d2554 x3   size=159   covered=False 
+
+================================================================================
+D9e: THE PRODUCER IS NAMED BY ITS OWN LOG STRING - CHAIN IS CLOSED
+================================================================================
+0x20d4c0 (covered) is a DRAINER, not a door:
+    w8 = *(u32*)0x24624f4 ; if (w8 < 1) skip loop
+    loop i in 0..count:
+        w9 = *(u32*)(0x2461b98 + i*8)              per-element SIZE (parallel array)
+        x8 = *(u64*)(0x24624f0 + i*8 + 0x2c8)      per-element DATA pointer
+        w3,w4 = *(u32*)x8, *(u32*)(x8+4)
+        bl 0x1db0ec   (buffer = x8+8, size = w9-8)  <-- THE 16,494-INSN MERGE
+        free(x8); zero both slots
+    str wzr,[x20,#0x4f4]                            RESETS count to 0
+
+0x20d5e0 (46 insns, uncovered) is the PRODUCER:
+    lock(mutex 0x2461b6c)
+    count = *(u32*)0x24624f4
+    if (count > 0xff) -> log("Native", <msg>) ; return     overflow guard, 256 max
+    if (!ptr) return ; if (size < 9) return
+    buf = malloc(size) ; memcpy(buf, ptr, size)
+    elem[count].data@+0x2c8 = buf ; sizes[count] = size
+    *(u32*)0x24624f4 = count + 1                            RAISES THE COUNT
+    unlock
+
+Its ONLY caller: 0xefa38 = Java_net_apex_1designs_payback2_PaybackActivity_GAME_MergeData
+
+The overflow string at 0x69c2b, read straight from the binary:
+    "PROFILE_QueueMergeCloudSavedData_WrongThread: merging too many cloud saves at once"
+
+=> 0x20d5e0 IS PROFILE_QueueMergeCloudSavedData. The whole chain is:
+    Android Java   GAME_MergeData(byte[] data, int len)
+      -> 0xefa38  (JNI entry, 45 insns, UNCOVERED, no browser equivalent)
+      -> 0x20d5e0 PROFILE_QueueMergeCloudSavedData (push: malloc+memcpy, count++)
+      -> 0x20d4c0 (drain: pop each, call merge, free, count=0)
+      -> 0x1db0ec SETTINGS_MergeSaveBuffer (16,494 insns = 10.5% of engine)
+      -> 0x1a718c x162 (setter) / 0x1d2554 x3
+
+VERDICT: the 16,494 insns are CLOUD-SAVE-MERGE code reached ONLY from the Android
+import entry. There is NO native producer anywhere in the binary - the sizes array
+0x2461b98 is referenced by exactly the producer and the drainer, nothing else. In the
+browser port count is therefore 0 in every state, which is exactly what D9c measured
+(25/25 menu clicks + a full played match, g4=0 while sibling fields moved).
+This is ANDROID-ONLY on hard evidence, not on inference. Not dead code, not a missing
+subsystem: code + drainer are translated and emitted, but the only producer is a JNI
+entry fed by the Android cloud-save import UI.
