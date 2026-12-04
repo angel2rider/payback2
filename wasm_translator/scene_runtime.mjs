@@ -608,6 +608,37 @@ export async function createSceneRuntime(opts = {}) {
   ]) adapter.register(name, fn);
 
   // ---- VFS + optional scene_libc allocator (shared by JNI, bridges, assets) --
+  // Save persistence: the engine writes /files/Backup.sav and /files/Payback.ini with
+  // fopen("wb") during play and reads them with fopen("rb") at the next boot.  Without a
+  // backend the in-memory libc files die with the page, so that boot-time read returns NULL
+  // and the engine's save/config parser never runs.  localStorage is the smallest durable
+  // store that survives a reload; opt out with ?saves=0 or globalThis.__PB_SAVES = 0.
+  const savesEnabled = opts.saves !== false &&
+    (globalThis.__PB_SAVES !== 0) &&
+    !/[?&]saves=0(&|$)/.test(String(globalThis.location?.search || ""));
+  const saveStore = (() => {
+    if (!savesEnabled) return null;
+    const PREFIX = "pbvfs:", INDEX = PREFIX + "__paths";
+    const b64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]); return btoa(s); };
+    const unb64 = (t) => { const s = atob(t); const u8 = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i); return u8; };
+    return {
+      loadAll() {
+        const out = [];
+        try {
+          const paths = JSON.parse(localStorage.getItem(INDEX) || "[]");
+          for (const p of paths) { const v = localStorage.getItem(PREFIX + p); if (v) out.push([p, unb64(v)]); }
+        } catch (_) { stats.warnings.push("save store unavailable; saves are session-only"); }
+        return out;
+      },
+      save(path, bytes) {
+        try {
+          const paths = JSON.parse(localStorage.getItem(INDEX) || "[]");
+          if (!paths.includes(path)) { paths.push(path); localStorage.setItem(INDEX, JSON.stringify(paths)); }
+          localStorage.setItem(PREFIX + path, b64(bytes));
+        } catch (e) { stats.warnings.push(`save persist failed: ${e.message}`); }
+      },
+    };
+  })();
   const vfs = opts.vfs || new AssetVFS({ bufferBase: L.vfsBase, engine: adapter.engine });
   vfs.setEngine(adapter.engine);
   let libc = null;
@@ -624,7 +655,7 @@ export async function createSceneRuntime(opts = {}) {
           .fill(0, sFBase, sFBase + 3 * 0x98);
         libc = mod.createSceneLibc({
           memory, heapBase: L.heapBase, heapEnd: L.heapBase + L.heapSize,
-          vfs, sFBase,
+          vfs, sFBase, persist: saveStore,
           onLog: (entry) => stats.logs.push(entry),
           now: opts.now,
           // Bionic condvar deadlines use CLOCK_MONOTONIC, not wall clock.

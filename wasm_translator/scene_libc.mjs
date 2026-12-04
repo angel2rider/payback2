@@ -95,6 +95,13 @@ export function createSceneLibc(options = {}) {
     maxStringBytes = DEFAULT_MAX_STRING,
     maxFileBytes = DEFAULT_MAX_FILE,
     sFBase = 0,
+    // Optional save persistence: { loadAll(): [path, Uint8Array][], save(path, Uint8Array): void }.
+    // The engine writes its own /files/*.sav and *.ini through fopen("wb")+fwrite and
+    // reads them back with fopen("rb") on the NEXT boot.  Without a backend those bytes
+    // die with the page, so the boot-time save parser (a 34,847-instruction switch) can
+    // never run.  Callers supply storage (localStorage / IndexedDB); this layer only
+    // hydrates the file map at init and flushes on fflush/fclose.
+    persist = null,
   } = options;
 
   const firstView = options.memory ? viewOf(options.memory) : null;
@@ -223,6 +230,31 @@ export function createSceneLibc(options = {}) {
 
   // ------------------------------------------------------------ file layer ---
   const files = new Map();      // normalized platform path -> { bytes, size }
+  let persistErrors = 0;
+  if (persist && typeof persist.loadAll === "function") {
+    onLog("[libc] persist backend attached");
+    try {
+      for (const [rawPath, rawBytes] of persist.loadAll() || []) {
+        const key = pathKey(rawPath);
+        if (!key || !rawBytes || !rawBytes.length) continue;
+        const bytes = rawBytes instanceof Uint8Array ? rawBytes
+          : rawBytes instanceof ArrayBuffer ? new Uint8Array(rawBytes)
+          : ArrayBuffer.isView(rawBytes) ? new Uint8Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength)
+          : Uint8Array.from(rawBytes);
+        files.set(key, { bytes, size: bytes.length });
+        onLog(`[libc] persist restored ${key} (${bytes.length} bytes)`);
+      }
+    } catch (e) {
+      persistErrors++;
+      onLog(`[libc] persist.loadAll failed: ${e.message}`);
+    }
+  }
+  function flushPersist(st) {
+    if (!persist || typeof persist.save !== "function") return;
+    if (!st || st.kind !== "file" || !st.file || st.file.size <= 0) return;
+    try { persist.save(st.path, st.file.bytes.slice(0, st.file.size)); }
+    catch (e) { persistErrors++; onLog(`[libc] persist.save(${st.path}) failed: ${e.message}`); }
+  }
   const openFiles = new Map();  // FILE* token -> state
   const sinkStates = new Map(); // Bionic __sF tokens keep persistent EOF/error flags
   let nextToken = FILE_TOKEN_BASE;
@@ -775,8 +807,16 @@ export function createSceneLibc(options = {}) {
       if (!token) onLog(`[libc] fopen("${path}", "${mode}") -> NULL`);
       return token || 0;
     },
-    fclose(e) { return openFiles.delete(toNum(e.reg_read_i64(0))) ? 0 : -1; },
-    fflush() { return 0; },
+    fclose(e) {
+      const token = toNum(e.reg_read_i64(0));
+      const st = openFiles.get(token);
+      flushPersist(st);
+      return openFiles.delete(token) ? 0 : -1;
+    },
+    fflush(e) {
+      if (e) flushPersist(openFiles.get(toNum(e.reg_read_i64(0))));
+      return 0;
+    },
     feof(e) {
       const st = stdioState(e.reg_read_i64(0));
       return st && st.eof ? 1 : 0;
