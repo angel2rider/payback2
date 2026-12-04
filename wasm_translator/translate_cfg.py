@@ -338,13 +338,14 @@ def build_cfg_body(insns, warnings, preserve_state=False, external_calls=None,
                 # back as -1), so any in-guest counter reports garbage.  The PC ring
                 # also only holds the last 16384 instructions, i.e. milliseconds of a
                 # multi-minute match, and cannot catch a one-shot call.
-                gi = G_WATCH_BASE + 3 * _WATCH_SLOTS[ins.address]
+                gi = G_WATCH_BASE + 4 * _WATCH_SLOTS[ins.address]
                 out += (bytes([0x23]) + T.uLeb(gi) + bytes([0x42, 0x01, 0x7c]) +
                         bytes([0x24]) + T.uLeb(gi))  # count += 1
                 # capture the caller (x30/lr) and the first argument (x0): guest
                 # x0..x31 are exported globals g0..g31, so this touches no memory
                 out += (bytes([0x23, 30]) + bytes([0x24]) + T.uLeb(gi + 1))
                 out += (bytes([0x23, 0]) + bytes([0x24]) + T.uLeb(gi + 2))
+                out += (bytes([0x23, 8]) + bytes([0x24]) + T.uLeb(gi + 3))
             if __import__("os").environ.get("PB_CFG_PCRING"):
                 # Opt-in per-instruction PC ring for probe builds only.  The
                 # single `guest_pc` global keeps just the last instruction, which
@@ -649,7 +650,7 @@ def build_module(ranges, data, so=None, preserve_state=False,
     if scene_abi:
         nglobals = max(nglobals, G_GUEST_PC + 1)
     if _WATCH_SLOTS:
-        nglobals = max(nglobals, G_WATCH_BASE + 3 * len(_WATCH_SLOTS))
+        nglobals = max(nglobals, G_WATCH_BASE + 4 * len(_WATCH_SLOTS))
     globals_sec = T.section(6, T.vec(
         [b"\x7e\x01" + T.i64const(0) + bytes([T.END]) for _ in range(32)] +
         [b"\x7d\x01" + b"\x43" + b"\x00\x00\x00\x00" + bytes([T.END]) for _ in range(32)] +
@@ -708,10 +709,11 @@ def build_module(ranges, data, so=None, preserve_state=False,
         add_export(b"set_fp_high_bits", 0, dispatch_index + 4)
         add_export(b"guest_pc", 3, G_GUEST_PC)
         for _a, _gi in sorted(_WATCH_SLOTS.items()):
-            _s0 = G_WATCH_BASE + 3 * _gi
+            _s0 = G_WATCH_BASE + 4 * _gi
             add_export(("watch_%x" % _a).encode(), 3, _s0)
             add_export(("watchlr_%x" % _a).encode(), 3, _s0 + 1)
             add_export(("watchx0_%x" % _a).encode(), 3, _s0 + 2)
+            add_export(("watchx8_%x" % _a).encode(), 3, _s0 + 3)
     export_sec = T.section(7, T.vec(exports))
 
     if warnings:

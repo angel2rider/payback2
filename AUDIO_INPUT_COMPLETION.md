@@ -559,6 +559,36 @@ Notes that matter for anyone extending this:
   from 0x38e0f8, so the buffer the pump reads and the buffer the kernel writes can differ
   with no crash and no error. Both are measurable in one probe: capture w8 at 0x130488 and
   compare *(u32*)0x38e0f8 against the pump's 0x141dc42.
+- **SIXTH correction: the count gate does NOT fire in-match, and 0x130448 is a 16-slot
+  record loop, not a mixer over the bank.** Measured with x8 captured (stride-4 globals:
+  count, lr, x0, x8) in a clean match:
+      130448  c=966   x0=0x141dc42  x8=0x1     (entered 966x)
+      130488  c=448   x0=0x141dc42  x8=0x100   (ONLY 448 reach here!)
+      13084c  c=0     dead site, consistent with earlier rounds
+      *(u32*)0x38e0f8 = 0x1529ac0  != 0x141dc42   -> "differs"
+      *(i32*)0x141dc42 = 0,0        *(i32*)0x1529ac0 = -1,-1
+  x8 = 0x100 = 256 at the guard, so `cmp w8,#1; b.lt 0x13074c` PASSES - my "count<1 skips
+  all mixing" explanation of the silence is FALSIFIED and retracted. Also 518 of the 966
+  entries never reach 0x130488, so most calls exit earlier still.
+- **What the loop actually is (static, exact):**
+      0x1304c0 add  x1,#0x7f0      ; 0x14157f0
+      0x1304cc add  x3,#0xbf0      ; 0x1415bf0  sentinel record
+      0x1304d4 mov  w12,#-1
+      0x1304d8 str  wzr,[x4,#0x20] ; rec+0x20 = 0     clearing a FREE slot
+      0x1304dc str  w12,[x4,#0x2c] ; rec+0x2c = -1
+      0x1304e0 strh w6,[x4,#0x1c]
+      0x1304e4 str  x5,[x4]
+      0x1304f0 b.eq 0x13074c       ; after 16 iterations -> RETURN
+      0x1304f4 ldr  x4,[x20,x9,lsl #3] ; x4 = ptrTable[i]
+  Sixteen slots, sourced from a pointer table at x20. Free slots are cleared; live slots
+  fall through to a mix branch. 16 is exactly the count of records I measured with len>0
+  earlier, so this loop is very likely THE consumer - and the mix target it dereferences,
+  *(u32*)0x38e0f8 = 0x1529ac0, is a DIFFERENT buffer from the 0x141dc42 the pump passes
+  and reads. It currently holds -1,-1 (empty).
+- **Next round, three captures, one build:** x20 at 0x1304f4 (pointer table base) and x4
+  (the record) to prove live records reach the mix branch; then follow the mix branch's
+  store to see whether it lands in x0 (0x141dc42) or x14 (0x1529ac0). If it lands in
+  0x1529ac0, the fix is to point the sink at that buffer rather than to touch the mixer.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
