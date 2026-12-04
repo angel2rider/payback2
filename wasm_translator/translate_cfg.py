@@ -341,6 +341,31 @@ def build_cfg_body(insns, warnings, preserve_state=False, external_calls=None,
                 out += target_code + bytes([0x21, 8])          # target -> scratch
                 out += T.i64const(ins.address + 4) + bytes([0x24]) + T.uLeb(30)
                 target_code = bytes([0x20, 8])
+            if _INDWATCH_SLOTS:
+                _mn = G_INDWATCH_BASE + len(_INDWATCH_SLOTS) + 3
+                _mx = _mn + 1
+                # min (0 = unset): if (min == 0 || t < min) min = t
+                out += target_code + bytes([0x21, 8])
+                out += (bytes([0x23]) + T.uLeb(_mn) + bytes([0x50, 0x04, 0x40]) +
+                        bytes([0x20, 8, 0x24]) + T.uLeb(_mn) + bytes([0x0b]))
+                out += (bytes([0x20, 8]) + bytes([0x23]) + T.uLeb(_mn) +
+                        bytes([0x55]) + bytes([0x04, 0x40]) +
+                        bytes([0x20, 8, 0x24]) + T.uLeb(_mn) + bytes([0x0b]))
+                # max
+                out += (bytes([0x20, 8]) + bytes([0x23]) + T.uLeb(_mx) +
+                        bytes([0x55]) + bytes([0x04, 0x40]) +
+                        bytes([0x20, 8, 0x24]) + T.uLeb(_mx) + bytes([0x0b]))
+                # Capture at the EMISSION SITE: target_code is the real guest target
+                # here (before the call clobbers it). The dispatcher's own local 0 does
+                # NOT hold it after argument shuffling - measured, see indwatch.md D10d.
+                for _wa, _wi in sorted(_INDWATCH_SLOTS.items()):
+                    _wg = G_INDWATCH_BASE + _wi
+                    out += target_code + T.i64const(_wa) + bytes([0x51, 0x04, 0x40])
+                    out += (bytes([0x23]) + T.uLeb(_wg) + T.i64const(1) +
+                            bytes([0x7c, 0x24]) + T.uLeb(_wg))
+                    out += bytes([0x0b])
+                out += target_code + bytes([0x21, 8])          # keep target for the call
+                target_code = bytes([0x20, 8])
             c = callee_for(None)
             out += call_with_state(target_code, c, preserve_state,
                                    with_target=(c == dispatch_index))
@@ -740,7 +765,7 @@ def build_module(ranges, data, so=None, preserve_state=False,
     if _WATCH_SLOTS:
         nglobals = max(nglobals, G_WATCH_BASE + 6 * len(_WATCH_SLOTS))
     if _INDWATCH_SLOTS:
-        nglobals = max(nglobals, G_INDWATCH_BASE + len(_INDWATCH_SLOTS) + 4)
+        nglobals = max(nglobals, G_INDWATCH_BASE + len(_INDWATCH_SLOTS) + 6)
     g_cover = 0
     if _COVER:
         g_cover = max(nglobals, G_WATCH_BASE + 6 * len(_WATCH_SLOTS), G_GUEST_PC + 1) + 8
@@ -816,6 +841,8 @@ def build_module(ranges, data, so=None, preserve_state=False,
         add_export(b"indw_total", 3, _tb2)
         add_export(b"indw_first", 3, _tb2 + 1)
         add_export(b"indw_last", 3, _tb2 + 2)
+        add_export(b"indw_tmin", 3, _tb2 + 3)
+        add_export(b"indw_tmax", 3, _tb2 + 4)
         for _a, _i2 in sorted(_INDWATCH_SLOTS.items()):
             add_export(("indw_%x" % _a).encode(), 3, G_INDWATCH_BASE + _i2)
         for _a, _gi in sorted(_WATCH_SLOTS.items()):

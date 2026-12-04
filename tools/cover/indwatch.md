@@ -100,3 +100,41 @@ indw_total at the dispatcher as the entry-count control, and only then trust per
 STATUS OF THE 40: still unknown. Nothing measured so far - neither the earlier 0/33, nor 0/46 with
 dead controls, nor this constant-target run - supports calling them dead. The instrument has to be
 proven to fire on a known-reached address first.
+
+
+## D10e: CAPTURE MOVED TO THE EMISSION SITE - STILL A CONSTANT. STOPPING TO BUILD A KNOWN CASE.
+Moved the compare-and-increment from inside the generated dispatcher to the br/blr emission site
+(translate_cfg.py ~line 333), where target_code is the real guest target before the call clobbers
+it. Added indw_tmin/indw_tmax (min/max target seen) so the target RANGE becomes visible without
+having to guess a control address. Two things went wrong, in order:
+
+1. FIRST BUILD INVALID: I hand-encoded the min/max compares as 0x82/0x84 (not i64 compare opcodes;
+   i64.gt_s is 0x55). build_scene.py did not write the artifact, my script copied the previously
+   built (pinned) file, and the probe dutifully reported all zeros against a stale module. Caught it
+   only because indw_total also read 0 - a zero-everything run is the signature of "measured nothing".
+   Fixed to 0x55 and rebuilt.
+2. SECOND BUILD VALID, RESULT STILL CONSTANT:
+
+    phase   presents gameCount indw_total  tmin         tmax         indw_hit
+    boot          26        -1     24,921  0x78010028   0x78010028   0
+    menu          74        -1     33,305  0x78010028   0x78010028   0
+    match        285        36    215,975  0x78010028   0x78010028   0
+    played       340        57    307,781  0x78010028   0x78010028   0
+
+307,781 br/blr transfers counted, and the min AND max target are the same constant 0x78010028 -
+again a value that occurs nowhere in the .so and is outside every PT_LOAD (as with 0x78010025 at the
+dispatcher capture point; the two differ by 3, i.e. adjacent slots). A min==max over 307k samples is
+not plausible engine behaviour.
+
+CONCLUSION: the bug is in MY instrumentation encoding, not in the engine and not in the reachability
+question. Both capture points disagree with the constants they are supposed to read in the same
+characteristic way, which points at how I address/write the exported globals rather than at where I
+placed the probe.
+
+STOP RULE I am applying: no more full-session rebuilds until the mechanism is validated on a KNOWN
+case. Next step is a minimal fixture, not another probe run:
+  - a two-instruction guest function whose only indirect transfer has a compile-time-known target,
+  - built with PB_CFG_INDWATCH watching exactly that target,
+  - assert indw_total == 1 and indw_<that target> == 1.
+Only after that fixture passes is a session-wide zero on the 40 worth anything. Until then the status
+of the 40 remains UNKNOWN - no reading so far (0/33, 0/46, or either constant) bears on it.
