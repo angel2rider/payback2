@@ -1188,6 +1188,26 @@ Notes that matter for anyone extending this:
   product feature, not a coverage trick. Supplying arbitrary bytes to 0x1db0ec would be exactly the
   coverage inflation I ruled out. I am recording (a) as the Stage E accounting and (b) as an explicit
   open product decision for the user, not something I will smuggle in as "coverage work".
+- **STAGE D9f: THE 99 INDIRECT-ONLY SPLIT, AND A METHOD FIX THAT MATTERED.**
+  Built the reusable artifact this question always needed: a single pass over .text that materialises
+  adrp+add address pairs (tools/cover/mataddr.py). Then caught a real flaw in my OWN matcher - it
+  required rd==rn, which silently drops the common dispatch form `adrp x8,page; add x0,x8,#off`.
+  Rebuilt with register tracking (mataddr2.py). 12,978 sites first pass, 8,665 second, 3,064
+  distinct targets. Committed: tools/cover/dispatch99.txt + ind99_split.json.
+      A. CHAIN-GATED         59 fn /  62,493 insns  (bl callers exist, all uncovered)
+      B. NO STATIC REFERRER  40 fn /  52,456 insns  (no bl caller, no adrp+add materialisation
+                                                     under EITHER matcher, no R_AARCH64_RELATIVE
+                                                     pointer slot anywhere)
+      62,493 + 52,456 = 114,949 closes exactly.
+  **Correction to my own first pass, on the record:** it reported A=66/69,476 B=33/45,473 because
+  it counted a None owner as a caller. The 59/40 split above is the corrected one.
+- **Bucket B is NOT proven dead, and I am stating that in the artifact itself.** Absence of a static
+  referrer is not proof of unreachability - that is the exact inference I got wrong twice already
+  this session. B may be (a) genuinely dead in the original, or (b) reached by dispatch my matcher
+  cannot see (runtime-indexed offset tables, computed jumps, or data the Android wrapper supplies).
+  What holds on evidence: no bl caller, no materialisation, no relocated pointer. Separating (a) from
+  (b) needs a runtime probe over indirect branches - which the current translator does not emit. That
+  gap is now the single highest-value piece of harness work left.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the

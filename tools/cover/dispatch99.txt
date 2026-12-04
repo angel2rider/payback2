@@ -1,0 +1,53 @@
+The 99 indirect-only big functions, split by what static evidence exists
+
+A. CHAIN-GATED: 59 fn / 62493 insns  (bl callers exist, all uncovered)
+B. NO STATIC REFERRER FOUND: 40 fn / 52456 insns  (no bl caller, no adrp+add
+   materialisation under either matcher, no R_AARCH64_RELATIVE pointer slot)
+
+Materialised-address test: matcher #1 (rd==rn) 12,978 sites; #2 (rd!=rn, register-
+tracking) 8,665 sites; 3064 distinct targets. Of the 33 in bucket B, 0 are materialised
+by either - so B is not an artifact of the narrow first matcher.
+
+NOTE ON MY OWN FIRST PASS: an earlier run reported A=66/69,476 B=33/45,473 because it
+counted a None owner as a caller. The corrected split is A=59/62,493 B=40/52,456, and
+62,493+52,456=114,949 closes exactly. The numbers above are the corrected ones.
+
+A - largest:
+   0x29c81c size=3929  callers=1  covered_callers=0  ['0x28be9c']
+   0x28be9c size=2868  callers=4  covered_callers=0  ['0x28be9c', '0x28ee18']
+   0x2c653c size=2391  callers=1  covered_callers=0  ['0x2c4108']
+   0x241a38 size=2265  callers=1  covered_callers=0  ['0x25a508']
+   0x28524c size=1892  callers=1  covered_callers=0  ['0x286fdc']
+   0x298b6c size=1707  callers=1  covered_callers=0  ['0x28865c']
+   0x359fd0 size=1517  callers=14 covered_callers=0  ['0x358d14', '0x35940c']
+   0x2b3ca0 size=1473  callers=1  covered_callers=0  ['0x28be9c']
+   0x2a515c size=1420  callers=2  covered_callers=0  ['0x28524c', '0x2a7fac']
+   0x2a678c size=1409  callers=1  covered_callers=0  ['0x2a82a4']
+   0x15f0ec size=1403  callers=2  covered_callers=0  ['0x1609d0', '0x188b48']
+   0x29a618 size=1321  callers=1  covered_callers=0  ['0x298b6c']
+   0x35f46c size=1258  callers=14 covered_callers=0  ['0x35940c', '0x359fd0']
+   0x28865c size=1230  callers=2  covered_callers=0  ['0x28825c', '0x28865c']
+
+B - largest (no static referrer):
+   0x238bc4 size=4724 
+   0x2513e8 size=3012 
+   0x13761c size=2954 
+   0x2556c0 size=2741 
+   0x25a508 size=2720 
+   0x25d580 size=2578 
+   0x258194 size=2269 
+   0x247974 size=2122 
+   0x245cdc size=1830 
+   0x24ac48 size=1766 
+   0x2f34b0 size=1404 
+   0x2f4aa0 size=1388 
+   0x2ef428 size=1385 
+   0x2f1f10 size=1384 
+
+METHOD CAVEAT, stated because I have already been wrong this way twice:
+absence of a static referrer is NOT proof of unreachability. Bucket B may be
+(a) genuinely dead in the original, or (b) reached through dispatch my matcher cannot
+see (offset tables indexed at runtime, computed jumps, or data the Android wrapper
+supplies). What holds on evidence is only: no bl caller, no adrp+add materialisation,
+and no relocated absolute pointer in the binary points at these 40. Separating (a) from
+(b) needs a runtime probe over indirect branches, which the translator does not emit.
