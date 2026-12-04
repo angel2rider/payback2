@@ -367,6 +367,22 @@ Notes that matter for anyone extending this:
   reference base 0x1425c48 (0x130830, 0x1308b4, 0x1309b8, 0x130ab0, 0x130c68) and
   all five READ it; none stores an entry, so the writer caches the base across its
   function and is not reachable by a base-address xref. That is the open question.
+- **"Reads the wrong half of the double buffer" - FALSIFIED as the fix.** Both banks
+  read: bank0 (0x1425c48, inactive) points into the live array 0x14057f0 with real
+  lengths (3, 100, 3750000, 60, 14, 1215, 3, 3, 4, 4, 3, 3); bank1 (0x1425cc8,
+  ctr=1, the one rendered) is the empty aliased set (len=0). So I forced the select
+  to 0 expecting the populated bank to be rendered. It did not work, and the way it
+  failed matters: the pump went from **43.16 blocks/s to 0** and did not resume after
+  the forced value was released. Forcing the bank select HALTS the render path - the
+  pointer is load-bearing. The empty active bank is a SYMPTOM (a producer never
+  refilled it), not a select bug, and my "wrong half" story is retracted as a fix.
+  (First attempt at this test wrote ctr every 4 ms and produced a bogus result where
+  blk advanced 0.1/s - the write loop starved the guest. Discarded; only the 250 ms
+  cadence run, which held 43.16 blk/s in its own baseline, is used above.)
+- **Instrumentation builds must be restored, and were.** The PB_CFG_WATCH build had
+  overwritten the artifact; rebuilt default and verified byte-identical again
+  (IDENTICAL_TO_PINNED, 6543e22b250dc554). Any probe round that rebuilds must end with
+  this check.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
