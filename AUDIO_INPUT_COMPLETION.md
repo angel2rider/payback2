@@ -882,6 +882,36 @@ Notes that matter for anyone extending this:
   immediately (verified 6543e22b250dc554). The harness now bounds every CDP call
   (tools/cover/nav.mjs withTimeout) so a stall fails a step instead of stranding the tree in an
   instrumented state.
+- **STAGE C DONE PROPERLY: the engine ships 2,532 SYMBOLS, so uncovered code now has NAMES.**
+  The string-based buckets were guesswork with a real error rate. The .so carries .symtab/.dynstr:
+  mapping file offsets to vaddrs and parsing them yields 2,532 named functions
+  (tools/cover/symbols.py -> tools/cover/symbols.json). Two triage claims are now settled by name
+  rather than inferred from adjacent strings:
+    * 0xefa38 = Java_net_apex_designs_payback2_PaybackActivity_GAME_1MergeData - so
+      SETTINGS_MergeSaveBuffer (0x1db0ec, 16,494 insns) is a JNI ENTRY POINT invoked from the Java
+      layer, not from engine code. It has no bl callers because none exist; the bucket is
+      "Android platform path", and the honest fix is not to fake a call but to note it is only
+      reachable when the Java side calls GAME_MergeData.
+    * The earlier reading of 0x238bc4 as "the script trigger system" came from a neighbouring
+      string. With symbols available, adjacency is no longer used as evidence.
+  UNCOVERED SET BY FAMILY (of 391,503 uncovered instructions):
+      photon-net  fn 1,297  insns 49,209  (12.6%)   <- ExitGames/Photon multiplayer library
+      unnamed     fn 2,038  insns 306,712 (78.4%)   <- the real engine body, no symbols
+      other-named fn   421  insns 21,480            <- e.g. egbn_mul_comba8, GameActivity_register
+      ui/string   fn   146  insns  8,546  ( 2.2%)
+      opus-codec  fn    53  insns  4,532  ( 1.2%)
+      ssl/crypto  fn    15  insns    697  ( 0.2%)
+      jni         fn    15  insns    327  ( 0.1%)
+  This redirects stage D: the largest NAMED reachable family is Photon at 49,209 instructions. It
+  runs on connection attempt even when the connection fails, so it does not need a live server to
+  execute - it needs the multiplayer path to be entered. opus (4,532) is likewise only reachable if
+  a stream decodes opus rather than PCM.
+- **Harness failure #2, and the rule it establishes.** A 160-click menu sweep with per-click log
+  evaluation hung for ~30 minutes with the instrumented wasm installed; killed and restored
+  (6543e22b250dc554 verified). Two hangs in two rounds at 14 and 160 clicks respectively, while
+  ~40-50 click sessions always completed, puts the practical bound at a few dozen interactive steps
+  per session. Every probe from here on is budgeted small and forced to dump coverage before it
+  exits, so a stall costs a step rather than a round.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
