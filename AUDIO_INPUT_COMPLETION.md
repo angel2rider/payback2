@@ -1072,6 +1072,30 @@ Notes that matter for anyone extending this:
   asserting exactly this. The control earned its cost: it falsified my hypothesis instead of
   confirming it. What the light instrument IS good for is throughput: 2.24x more content per round,
   at a 0.9% (2-function) coverage cost, which is the right trade for stage B/D sweeps.
+- **STAGE D9: THE 26 REACHABLE-BIG FUNCTIONS ARE PATH-NOT-YET-REACHED, AND MY FIRST THEORY WAS WRONG.**
+  Split of the 125 unnamed big functions (156,309 insns):
+      26 fn / 41,360 insns  have a COVERED direct caller   -> a real branch away
+      99 fn / 114,949 insns are indirect-only / no covered caller
+  First hypothesis, from string refs inside the biggest doorway 0x18b968: that it was the front-end
+  asset loader, and that loading SoundData.dat / water.amct / earth.amct / SkinDetail.amct /
+  FE_*_High glyphs would unlock the 5 big callees hanging off it. **That was wrong, and cheaply
+  falsified**: the loaders reached from those exact strings all sit in one window
+      0x18ba6c FE_Small_High -> bl 0x140204 covered, 0x111b70 covered, 0xed508 covered
+      0x18bad4 water         -> bl 0x121368 covered  (1,891-insn shared resource loader)
+      0x18bb30 SkinDetail    -> bl 0xf9208 covered, 0x1d3fe4 covered
+      0x18c160 SoundData     -> bl 0x18b040 covered, 0x210b58 covered x2
+  Every callee behind those asset strings is ALREADY covered, so asset loading is not the gate.
+- **Guard windows read, committed as tools/cover/guards26.txt.** For each of the 26 I disassembled
+  the instructions leading into the call site. All 26 are plain unconditional `bl`s sitting in
+  straight-line code inside covered functions, e.g.
+      0x18fbd8 str w8,[x11,#0xbd8]; cbz w10,#0x18fbe8; bl #0x144548; bl #0x188b48
+      0x1c5e9c fmul s4,s4,s5; fmadd s1,s3,s1,s2; fadd s0,s0,s4; bl #0x134d78
+  If a site had executed, its callee would have a counter. None do. So these 26 are NOT dead
+  (real unconditional callers exist), NOT missing subsystems (the calls are already translated and
+  emitted), and NOT indirect-only - they are PATH-NOT-YET-REACHED: the caller's control flow never
+  arrives at that instruction during the profiled content. The gate is upstream state inside the
+  caller (for 0x1db0ec already shown to be a count>=1 list that is empty at boot and at menu), not
+  the callee's own code.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
