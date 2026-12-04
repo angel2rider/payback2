@@ -1331,6 +1331,11 @@ export async function createSceneRuntime(opts = {}) {
   // engine stays stuck on its one boot block until this pump runs.
   const audio = {
     enabled: audioEnabled,
+    // ?enginedrive=1 - see AUDIO_INPUT_COMPLETION.md (experimental, default off).
+    // URL flag, or a global set by an init script before the engine boots
+    // (the harness drops the query string on some navigations - measured).
+    engineDrive: globalThis.__PB_ENGINEDRIVE === 1 ||
+      /[?&]enginedrive=1(&|$)/.test(globalThis.location?.search || ""),
     sink: null,
     sinkError: null,
     worker: null,
@@ -1495,6 +1500,27 @@ export async function createSceneRuntime(opts = {}) {
     });
     if (!due) return status(false, sinkRunning ? "sink buffered" : "not due");
     audio.nextDue = nextAudioDue({ now, nextDue: audio.nextDue, durationMs: paceMs });
+    // EXPERIMENTAL (?enginedrive=1): drive the engine's own single-voice mixer
+    // entry with the engine's own arguments (id 0x20, rate 0xac44 - the values the
+    // level-start jingle passes).  Measured to produce live PCM (tempNonzero
+    // 894/1024, nz +7,720 in 3 s) when invoked directly.  Fire-and-forget and
+    // single-flight so the pump's pacing is untouched whether or not it resolves.
+    audioTelemetry.engineDriveFlag = !!audio.engineDrive;
+    if (audio.engineDrive && !audio.engineDriveBusy && !sinkRunning) {
+      const th = threads.all().find((t) => t.id === "2") || threads.all()[0];
+      if (th && typeof threads.invoke === "function") {
+        audio.engineDriveBusy = true;
+        audio.engineDriveCalls = (audio.engineDriveCalls || 0) + 1;
+        Promise.resolve(threads.invoke(th, 0x130a54, 0x20, 0xac44))
+          .catch(() => { audio.engineDriveFails = (audio.engineDriveFails || 0) + 1; })
+          .finally(() => { audio.engineDriveBusy = false; });
+        // Mirror onto the telemetry facade - runtime.audio is audioTelemetry, a
+        // DIFFERENT object from the internal audio state these counters live on.
+        audioTelemetry.engineDrive = true;
+        audioTelemetry.engineDriveCalls = audio.engineDriveCalls;
+        audioTelemetry.engineDriveFails = audio.engineDriveFails || 0;
+      }
+    }
     audio.pumping = true;
     audio.pumps++;
     audio.lastPumpAt = now;

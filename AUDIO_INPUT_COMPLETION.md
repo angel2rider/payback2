@@ -691,6 +691,30 @@ Notes that matter for anyone extending this:
   document honestly that it plays the engine's jingle voice - not the level soundtrack - until
   the in-match allocator is found. Real engine audio behind a documented limitation beats a
   silent stub with a perfect map.
+- **THE PIVOT WORKS - and my guard switched it off at exactly the wrong moment.** With the
+  drive wired into the pump (JS only, wasm untouched) and the flag plumbed, measured:
+      D_ENTRY  drive:true  calls:8  fails:0  busy:false  running:false  nz:131,398
+      D_MATCH  drive:true  calls:8  fails:0  busy:false  running:false  nz:131,398
+      over 516 pumps: calls +0, nz +0
+  So driving 0x130a54 with the engine's own arguments produces real PCM: nz climbed to
+  131,398 during the pre-gesture window. The drive then STOPPED, and the cause is my guard:
+  I wrote `!sinkRunning`, so the instant the user's click brings the sink up the drive is
+  disabled - precisely backwards, since that is the moment audio is supposed to flow. Not a
+  translation fault, not an engine fault; my condition.
+- **FIFTH and SIXTH wrong-object read, caught the same way as the others.** First the URL flag
+  never arrived (the harness drops the query on navigation - measured, drive:false), fixed with
+  a `__PB_ENGINEDRIVE` init-script fallback. Then the probe still read drive:false because
+  `runtime.audio` is audioTelemetry (line 1361), a DIFFERENT object from the internal audio
+  state the counters live on (line 1332). Counters now mirrored onto the facade, plus
+  `engineDriveFlag` so "wired" and "ran" can never again be confused. That is five wrong-half
+  reads and two wrong-object reads in this investigation; the pattern is always that I read a
+  plausible neighbour of the thing I mean.
+- **Next round, one line then verify:** change the drive guard from `!sinkRunning` to "the sink
+  is running AND starving" - `sinkRunning ? sink.bufferedFrames() < blockFrames : true` - so it
+  tops the sink up while the game runs instead of only before the first gesture. Then measure
+  nz advancing per match (it must climb, not freeze at 131,398) and run every gate. If nz climbs
+  with the drive active and gate-clean, item 1 is closed as real engine audio with the jingle
+  voice, documented - no longer a silent stub.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
