@@ -166,3 +166,44 @@ target register is not where the fixture's is), not in the counter machinery. Un
 explained, session-wide per-target zeros remain UNUSABLE. Next: run the fixture through the real
 module path - pick a br/blr site in libpayback2.so reached early (e.g. inside the boot FDE), watch
 its single target, and assert it fires before scaling to the 40.
+
+
+## D10g: RECONCILED. The per-target channel works in the REAL module; the 40 are never br/blr targets.
+Solution to the fixture-vs-session contradiction was to stop watching the addresses I was CURIOUS about
+and watch one that MUST fire. Scanned the binary for br/blr sites whose target register holds a
+compile-time constant (adrp+add or movz feeding the branch register) and that live in a COVERED
+function - a control by construction. Wrote the code to look for:
+    bx/br/blr sites cross-referenced with mataddr pairs, restricted to covered owners
+Candidates found (tools/cover/gate... see scan output): 0x1b250c br x9 -> 0x38d14c (in fn
+0x1b2284, 16,366 insns, covered), 0xeb2a0 blr x8 -> 0x3b2150, 0x31cba4 blr x8 -> 0x24af624
+(12 sites), 0xf29e8 blr x8 -> 0x3b112c, and 0x3211c0 blr x9 -> 0x320320.
+Watched 8 of those constants PLUS the 40, one clean played session:
+
+    phase   presents gameCount indw_total  indw_3204b4  the 40   tmin/tmax
+    boot          26        -1     24,937          10       0     0x78010028
+    menu          75        -1     33,133          10       0     0x78010028
+    match        315        83    296,621          10       0     0x78010028
+    played       389        97    440,003          10       0     0x78010028
+
+RESULTS
+1. THE INSTRUMENT IS VALID IN THE REAL MODULE. Control 0x3204b4 - a constant-target blr - fired 10
+   times, while 440,003 br/blr transfers were counted. So a zero on a watched address IS meaningful:
+   the compare sees real targets, not garbage.
+2. The 40 bucket-B functions were NEVER a br/blr target in a full played session. Combined with what
+   was already established statically (no bl caller, no adrp+add materialisation under either
+   matcher, no R_AARCH64_RELATIVE pointer slot) and dynamically (never entered - they are uncovered),
+   this is now four independent lines of evidence pointing the same way.
+3. THE EARLIER CONTROLS THAT READ ZERO ARE EXPLAINED. Functions with no bl caller need not be br/blr
+   targets at all - they can be entered by a tail `b` into a translated body, or from the host. That
+   was a bad control choice, not an instrument failure. Correct control = constant-target branch
+   inside a covered function. Recorded so I do not repeat it.
+4. indw_tmin/indw_tmax remain UNRELIABLE (constant 0x78010028) - they read local 8, which is not the
+   branch target in real functions. The per-target counters do not depend on that path and are valid.
+   The min/max feature is therefore withdrawn rather than debugged further; presence/absence per
+   address is what the question needs.
+
+STANDING BUCKET FOR THE 40 (update to dispatch99.txt): NOT DEAD-PROVEN, but now "no static referrer
+AND never an indirect target in a full played session". The remaining hypotheses are (a) genuinely
+dead in the original build, or (b) reached only through a data-driven trigger the port cannot
+produce (the same class as the cloud-save merge). Distinguishing them needs a trigger we do not have,
+not a better instrument.

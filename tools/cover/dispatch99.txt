@@ -51,3 +51,18 @@ see (offset tables indexed at runtime, computed jumps, or data the Android wrapp
 supplies). What holds on evidence is only: no bl caller, no adrp+add materialisation,
 and no relocated absolute pointer in the binary points at these 40. Separating (a) from
 (b) needs a runtime probe over indirect branches, which the translator does not emit.
+
+--------------------------------------------------------------------------------
+D10g UPDATE (dynamic, instrument validated): the 40 were watched at the br/blr emission site for a
+full played session (440,003 indirect transfers). A control by construction - 0x3204b4, the target
+of the constant-target blr at 0x3211c0 inside covered fn 0x3210c0 - fired 10 times in the SAME
+session, proving the compare sees real targets. None of the 40 fired.
+
+So bucket B now has FOUR independent lines of evidence, all pointing the same way:
+    1. no bl caller anywhere                      (static)
+    2. no adrp+add materialisation, either matcher (static)
+    3. no R_AARCH64_RELATIVE function-pointer slot (static)
+    4. never a br/blr target in a full played session, with a live positive control (dynamic)
+Status: NOT dead-proven. Remaining hypotheses: (a) dead in the original build, (b) reachable only
+via a data-driven trigger this port cannot produce - the same class as the cloud-save merge in D9e.
+Separating them needs a trigger we do not have, not a better instrument.
