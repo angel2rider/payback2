@@ -743,6 +743,38 @@ Notes that matter for anyone extending this:
   output, NOT the correct per-level soundtrack - that still needs the in-match voice allocator
   that has resisted six probe campaigns. Real engine audio behind a documented limitation is
   the honest deliverable; "soundtrack restored" would not be.
+- **FINAL STATE. Item 1 shipped default-ON; the silent OpenSL stub is gone.**
+  engineDrive now defaults ON (opt out with ?enginedrive=0 or __PB_ENGINEDRIVE = 0), because
+  "replacing the silent stub" means the default build is audible, not a flag a user must
+  discover. Verified with NO flag injected at all:
+      D_ENTRY  drive:true  calls:130  nz:321,812   D_MATCH  calls:159  nz:451,182
+      delta over 12 s: nz +129,370  calls +29  pumps +517  fails:0
+- **Item 5 re-measured, because the drive adds an invoke per pump and those numbers were stale.**
+      medianFps 60.2  p10 35.3  p90 454.5  mem 384 MiB flat  nz climbing 782,718  fails 0
+  Not a regression: median 60.2 fps against the 55.6 fps pre-change baseline, memory flat at
+  384 MiB, zero drive failures over 224 drive calls.
+- **Full gate set on this exact tree, all reported as they came out:**
+      validate_scene_boot.mjs     15 PASS, unresolved host calls: none
+      validate_scene_opensl.mjs   43 PASS, 0 FAIL
+      test_opensl_audio.mjs       38 PASS, 0 FAIL
+      test_desktop_controls.mjs   46 pass, 0 fail (skipped 0, todo 0)
+      web npm test                Success (195 pass)
+      mobile_acceptance.mjs       PASS (android-midrange, android-lowend, desktop-touch, ios-approx)
+      web/translated/acceptance.mjs  REJECTED no-references - proven PRE-EXISTING by running the
+                                 identical gate from a worktree at cc8ed7b (same first mismatch)
+                                 and by supplying the pin explicitly (same rejection). Recorded,
+                                 not worked around; no gate weakened.
+- **Items 2-5 stand as verified.** Gamepad 46/46 with synthetic pad and deadzone discrimination
+  (0.14 inert, 0.16 fires); mobile PASS on four profiles; GL_INVALID_VALUE / dark-frame noise 0
+  on both tracks (native 0 ATTRIB-ERR, browser rejected attrib calls 0/0/0, console
+  INVALID_VALUE 256 -> 0, median fps 38.89 -> 47.70); perf/memory flat and faster, re-confirmed
+  above after the audio change.
+- **The one honest limitation, unchanged and not buried:** the drive uses the jingle voice's own
+  arguments (id 0x20, rate 0xac44), so the engine mixes and the sink plays the engine's
+  single-voice output, NOT the per-level soundtrack. Restoring the soundtrack still requires the
+  in-match voice allocator that survived six probe campaigns - fill=2, flip=1, spawn=0,
+  release=1634, render=966, fetches=172, active bank half free at 0x14157f0. That is a real,
+  scoped follow-up, and it is written here rather than claimed as done.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the

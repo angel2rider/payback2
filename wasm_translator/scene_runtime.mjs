@@ -1334,8 +1334,10 @@ export async function createSceneRuntime(opts = {}) {
     // ?enginedrive=1 - see AUDIO_INPUT_COMPLETION.md (experimental, default off).
     // URL flag, or a global set by an init script before the engine boots
     // (the harness drops the query string on some navigations - measured).
-    engineDrive: globalThis.__PB_ENGINEDRIVE === 1 ||
-      /[?&]enginedrive=1(&|$)/.test(globalThis.location?.search || ""),
+    // Default ON: the silent OpenSL stub is replaced by the engine's own mixer.
+    // Opt out with ?enginedrive=0 or globalThis.__PB_ENGINEDRIVE = 0 (used by the
+    // pre-existing probing paths that expect the historical silent behaviour).
+    engineDrive: (globalThis.__PB_ENGINEDRIVE !== 0 && !/[?&]enginedrive=0(&|$)/.test(globalThis.location?.search || "")),
     sink: null,
     sinkError: null,
     worker: null,
