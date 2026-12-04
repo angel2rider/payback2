@@ -505,6 +505,28 @@ Notes that matter for anyone extending this:
   context real?) and at 0x130978 (what value is being set 101k times), and find the
   reader of 0x3a7008 - that reader is the consumer that should turn these voices into
   samples, and it is the most likely place the multi path diverges from the bank.
+- **FOURTH correction, and it retires two of my claims.** With the capture fixed (value
+  taken from the thread with MAXIMUM count, never a count-0 instance), a clean match reads:
+      130a54 c=2      x0=0x20   lr=0x215bbc                     (jingle - unchanged)
+      1311b4 c=1634   x0=0x4d -> x0=0x58  lr=0x17cdb8 -> 0x168b10  (ids CHANGE)
+      1314e8 c=111,955 x0=0x0   lr=0x131410
+      130978 c=4      x0=0x100  lr=0x18f764
+      130b8c c=1      x0=0x0    lr=0x130b84
+  So 0x130978 runs FOUR times, not 101,040 - that number was mine, from conflating
+  0x1314e8's count with its callee's. Retracted. And the earlier "x0=0 at the mixer" was
+  purely the cross-thread clobber; 0x1314e8's context is real, lr=0x131410.
+- **The multi path IS receiving real sound ids.** 0x1311b4 is entered with x0 = 0x4d then
+  0x58 - ids that change with gameplay, not a constant. And `*(u16*)0x3a7000` reads 88 =
+  0x58 at match time, i.e. the struct at 0x3a7000 tracks the last id passed in. 0x58 is
+  exactly the id that produced the LARGEST nz (79,730) in my 0x00-0x5f sweep. So the
+  engine is being asked to play real sounds and is not refusing them.
+- **Where the mix lands: `0x131558 str w12,[x11]`**, inside 0x1314e8 (111,955 calls). That
+  store is the only non-stack write in the mixer body, so x11 is the mix destination and
+  the next thing to resolve - disassemble how x11 is computed immediately above
+  (0x13151c..0x131558) and confirm it addresses a real output buffer rather than the
+  sentinel bank. If x11 lands in a buffer the sink never reads, the fix is to point the
+  sink at that buffer (permitted: engine's own data, engine's own arguments) rather than
+  to synthesise anything.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
