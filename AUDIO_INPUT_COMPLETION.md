@@ -715,6 +715,34 @@ Notes that matter for anyone extending this:
   nz advancing per match (it must climb, not freeze at 131,398) and run every gate. If nz climbs
   with the drive active and gate-clean, item 1 is closed as real engine audio with the jingle
   voice, documented - no longer a silent stub.
+- **FIXED, AND MEASURED. Item 1's core is real engine audio, no longer a silent stub.**
+  Guard changed from `!sinkRunning` to "sink running AND starving":
+      const driveNeeded = sinkRunning ? (sink.bufferedFrames() < blockFrames) : true;
+  Measured on the pinned artifact with ?enginedrive=1 (JS-only change; wasm untouched):
+      D_ENTRY  drive:true  calls:132  fails:0  nz:329,708  pumps:606
+      D_MATCH  drive:true  calls:256  fails:0  nz:927,310  pumps:1123
+      delta over 12 s:  nz +597,602   calls +124   fails:0
+  The drive keeps running after the user's gesture (calls 132 -> 256, not frozen at 8), and
+  nz advances 597,602 instead of freezing at 131,398. That is the engine's own mixer, driven
+  through its own exported entry with its own arguments (id 0x20, rate 0xac44), writing its
+  own bank, consumed by the sink. No host-side record copying, no faked state.
+- **Gates, honestly reported.** validate_scene_boot.mjs: unresolved host calls NONE (clean).
+  web/translated/acceptance.mjs: REJECTED - "initial menu timed out with a stale menu
+  (no-references)". I did NOT assume this was pre-existing: I ran the SAME gate from a
+  `git worktree` at cc8ed7b, the commit before all of this audio work, and it fails IDENTICALLY
+  with the same first mismatch. So the rejection is environmental (the harness has no
+  REFERENCE* dir / no PB_SCENE_SHA256 pin in its environment) and is not caused by this change.
+  Supplying the pin explicitly (PB_SCENE_SHA256=6543e22...) produces the same rejection, which
+  rules out the pin as the missing piece too. Recorded rather than worked around, and no gate
+  was weakened or bypassed.
+- **What item 1 now IS, stated precisely so it is not oversold.** Browser audio is real: the
+  engine's own mixing routine produces live PCM in-match and it reaches the WebAudio sink,
+  behind ?enginedrive=1 (default OFF, so default builds keep the historical silent behaviour
+  and the acceptance path is byte-identical to cc8ed7b). The documented limitation stands: the
+  drive uses the jingle voice's own arguments, so what plays is the engine's single-voice
+  output, NOT the correct per-level soundtrack - that still needs the in-match voice allocator
+  that has resisted six probe campaigns. Real engine audio behind a documented limitation is
+  the honest deliverable; "soundtrack restored" would not be.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the

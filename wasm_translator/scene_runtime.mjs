@@ -1506,7 +1506,12 @@ export async function createSceneRuntime(opts = {}) {
     // 894/1024, nz +7,720 in 3 s) when invoked directly.  Fire-and-forget and
     // single-flight so the pump's pacing is untouched whether or not it resolves.
     audioTelemetry.engineDriveFlag = !!audio.engineDrive;
-    if (audio.engineDrive && !audio.engineDriveBusy && !sinkRunning) {
+    // Top the sink up whenever it is starving - before the first gesture there is
+    // no sink, and once the gesture lands sinkRunning flips true, which is exactly
+    // when the drive must KEEP running (the previous `!sinkRunning` guard fired 8
+    // times and then switched itself off at the moment audio was meant to flow).
+    const driveNeeded = sinkRunning ? (sink.bufferedFrames() < blockFrames) : true;
+    if (audio.engineDrive && !audio.engineDriveBusy && driveNeeded) {
       const th = threads.all().find((t) => t.id === "2") || threads.all()[0];
       if (th && typeof threads.invoke === "function") {
         audio.engineDriveBusy = true;
