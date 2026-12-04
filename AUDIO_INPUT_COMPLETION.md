@@ -844,6 +844,44 @@ Notes that matter for anyone extending this:
   work of the next stages, and the honest expectation is that some residual will prove
   unreachable (network peers, dead code, platform-only paths) - which is why stage C exists:
   every one of the 4,014 will end up in an explicit bucket with evidence, not in a percentage.
+- **STAGE D: THE 64% WAS NOT ALL CONTENT. 36.1% -> 42.1%, one real bug fixed.**
+  Hypothesis going in: the plateau is content (modes/maps not reached). Wrong in an important way.
+  The engine writes /files/Backup.sav and /files/Payback.ini with fopen("wb") during play and
+  reads them with fopen("rb") at the NEXT boot - measured, in its own log:
+      [libc] fopen("/files/Backup.sav", "wb") -> 7f000000 (file)
+      [libc] fopen("/files/Backup.sav", "rb") -> NULL        <- next boot
+  The libc file layer was read-in-practice-only: writes landed in an in-memory map that fclose
+  dropped, so every boot saw an empty save. The boot-time save/config deserializer is 0x1eb340 -
+  34,847 instructions, THE SINGLE LARGEST FUNCTION IN THE ENGINE, 5.2% of all translated code -
+  gated in 0x20d698 (which references "Payback.ini") on 0xefd14 (which references "%s/%s" and
+  "Backup.sav") returning a buffer of >= 9 bytes. It was UNREACHABLE BY CONSTRUCTION. No amount of
+  gameplay, input variety or session length could have executed it. This is the first bucket that
+  was neither dead code nor missing content but a missing SUBSYSTEM, and it was worth 5.2 points on
+  its own plus the cascade it triggers.
+  Fix: `persist` hook in scene_libc.mjs's file layer (hydrate `files` at init, flush on
+  fflush/fclose), wired in scene_runtime.mjs to a localStorage backend (pbvfs:<path> + __paths
+  index). Default-ON; opt out with ?saves=0 or globalThis.__PB_SAVES = 0. Verified across a reload
+  in the same profile: 26,744 bytes written, restored, and fopen("rb") -> 7f000000 (file).
+  Two-boot measured profile: fn 823/4808 = 17.1%, insns 284,372/675,875 = 42.1% (was 36.1%),
+  >=2000-insn functions 25/40 = 62.5% (73.0% of their instructions), unresolved 0.
+- **My own bugs this round, recorded because two of them produced WRONG NUMBERS, not crashes.**
+  (1) A coverage dump reading raw[k.value] instead of raw[k].value returned an all-zero coverage
+  of 0.0% - a silent zero, exactly the failure mode the watch counters were moved to globals to
+  avoid. (2) The hydrate path called a nonexistent asUint8Array helper; it only surfaced because
+  the restore logged a failure rather than proceeding. (3) An input sweep that pressed
+  Backspace/Enter/Tab silently NAVIGATED OUT of the match and reported a coverage REGRESSION
+  (32.3%) - measured against a menu, not a match. Navigation is timing-sensitive (~400 ms early =
+  no-op), so probes now assert an engine-owned marker (0x3a7000 count > 10) and abort otherwise.
+- **Next triaged bucket, with evidence, not a guess.** 0x1db0ec (16,494 insns) is
+  "SETTINGS_MergeSaveBuffer:v%d: Invalid data size " - a save-buffer MERGE. Its caller 0xefa38
+  (45 insns) has NO static callers at all, i.e. it is reached through indirect/JNI dispatch, so it
+  needs a Java-side trigger this build does not take in play. That is a platform-path bucket, not a
+  content bucket.
+- **Method note that cost a round.** A long sweep hung for ~55 minutes with the INSTRUMENTED wasm
+  installed, because the restore step never ran. Killed it and restored the pinned artifact
+  immediately (verified 6543e22b250dc554). The harness now bounds every CDP call
+  (tools/cover/nav.mjs withTimeout) so a stall fails a step instead of stranding the tree in an
+  instrumented state.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
