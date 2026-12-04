@@ -589,6 +589,33 @@ Notes that matter for anyone extending this:
   (the record) to prove live records reach the mix branch; then follow the mix branch's
   store to see whether it lands in x0 (0x141dc42) or x14 (0x1529ac0). If it lands in
   0x1529ac0, the fix is to point the sink at that buffer rather than to touch the mixer.
+- **SEVENTH correction, and it is the first one that points at the SMOKE not the mirror.**
+  I said *(u32*)0x38e0f8 = 0x1529ac0 was "a different OUTPUT buffer". It is not an output
+  buffer at all - it is READ as a sample table:
+      0x130520 ldr  x25,[x4,#0x10]
+      0x130530 cmp  w7,w5
+      0x130534 sub  w22,w15,w6
+      0x13053c add  w7,w6,#0x40
+      0x130550 add  w22,w7,w6
+      0x130554 ldrh w22,[x14,w22,sxtw #1]   ; <-- x14 READ as halfword table
+  So the chain is: record -> x25 (sample base) -> index computed from position -> halfword
+  fetched from the x14 table. x14 is the PCM/wavetable the mixer reads from, addressed via
+  *(u32*)0x38e0f8 = 0x1529ac0. That table currently reads -1,-1: EMPTY. Retract "the kernel
+  writes to a buffer the sink does not read" - the pump buffer 0x141dc42 is wired correctly
+  and the mixer does read it as its destination; what is missing is the SOURCE.
+- **This reorders the whole investigation.** The mixer is healthy, the record loop is
+  healthy, the count gate passes, the bank is not the render source, and the pump buffer
+  is correct. The only thing that is empty is the sample data the mixer multiplies from:
+  0x1529ac0, reached through the pointer at 0x38e0f8. In the original that table holds the
+  decoded waveform for the active voice, filled by the loader from SoundData.dat - and the
+  port DOES fully read SoundData.dat (1,302,159 B, the only audio asset, verified complete
+  before match start). So the loader reads the bytes and the mix reads an empty table: the
+  question is no longer "who renders" but "where did the decoded samples go".
+- **Next round, exact:** (i) xref page 0x38e000 - the load is `adrp x14,#0x38e000;
+  ldr x14,[x14,#0xf8]`, so the reference is recorded on the page base, not on 0x38e0f8
+  (which is why both 0x38e0f8 and 0x3a7008 looked unreferenced); (ii) find the writer of
+  that pointer and the writer of the table at 0x1529ac0; (iii) compare that address range
+  against where the port actually placed the decoded SoundData bytes.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
