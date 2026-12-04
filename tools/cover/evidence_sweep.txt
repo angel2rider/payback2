@@ -1,0 +1,163 @@
+# Stage D10i - static evidence sweep over ALL uncovered >=500 functions
+# S1 = has bl/b caller, S2 = address materialised (adrp+add), S3 = RELATIVE pointer slot
+# 'all-clear' means S1 false AND S2 false AND S3 false -> the four-line standard's static half
+
+address         insns   S1 first callers                  S2   S3 verdict
+0xeb77c           615    0 -                            False False ALL-CLEAR
+0xf0a38           529    0 -                            False False ALL-CLEAR
+0xf3d2c           783    1 0xf222c/bl                   False False referenced
+0xf4f8c           589    1 0xe5e70/bl                   False False referenced
+0xf5ef0           566    1 0xe5ed8/bl                   False False referenced
+0xf7094           815    1 0xe5eac/bl                   False False referenced
+0x126410          540    1 0xec398/bl                   False False referenced
+0x12d278          630    0 -                            False False ALL-CLEAR
+0x12de60          817    2 0x12f8c8/bl,0x12f8d0/bl      False False referenced
+0x12eb24          819    2 0x12f858/bl,0x12f8c0/bl      False False referenced
+0x132b0c         1776    2 0x1654ec/b,0x190fc0/bl       False False referenced
+0x134d78         1452    2 0x13a754/bl,0x1c5ea8/bl      False False referenced
+0x136428         1108    1 0x139e0c/bl                  False False referenced
+0x13761c         2954    1 0x13a7c0/b                   False False referenced
+0x141828          863   21 0x138058/bl,0x139648/bl,0x13a01c/bl False False referenced
+0x1425a4          559   23 0x133eac/bl,0x133f04/bl,0x133f60/bl False False referenced
+0x1518a0         2449    6 0x151860/bl,0x1c0140/bl,0x1c081c/bl False False referenced
+0x15f0ec         1403    2 0x160d94/bl,0x188c24/bl      False False referenced
+0x160e98          591   18 0x161bb4/bl,0x161c64/bl,0x161cc8/bl False False referenced
+0x16282c         1372    2 0x163e3c/bl,0x1c0a6c/bl      False False referenced
+0x168d68          882    2 0x16ad78/bl,0x16afac/bl      False False referenced
+0x16bb30          566    1 0x18fba4/bl                  False False referenced
+0x172dc0          705    1 0x18365c/bl                  False False referenced
+0x187920          698    2 0xe2c20/bl,0x190c94/bl       False False referenced
+0x188b48         1961    1 0x18fbe4/bl                  False False referenced
+0x18b0f4          541    2 0x18e9dc/bl,0x18ea38/bl      False False referenced
+0x193360          780   13 0x191c60/bl,0x191d30/bl,0x191d70/bl False False referenced
+0x193f90         1219    3 0x191c84/bl,0x191ccc/bl,0x191cf0/bl False False referenced
+0x1ad1c8          540    4 0x1b02f0/bl,0x1b06d4/bl,0x1bb3dc/bl False False referenced
+0x1b0fb0         1205   14 0x133a2c/bl,0x15ad88/bl,0x15adbc/bl False False referenced
+0x1c6828          806   14 0x1485dc/bl,0x1485fc/bl,0x1486c8/bl False False referenced
+0x1c9c44         1084    1 0x1cb394/bl                  False False referenced
+0x1cb7f0         1019    1 0x1cd308/bl                  False False referenced
+0x1db0ec        16494    2 0xefab4/bl,0x20d588/bl       False False referenced
+0x212668          901    2 0x192ee0/bl,0x192fb0/bl      False False referenced
+0x22b43c          619    7 0x107310/bl,0x175be8/bl,0x176078/bl False False referenced
+0x235e0c          753   43 0x235e08/b,0x237520/bl,0x237a6c/bl False False referenced
+0x237b84         1040    3 0x238db8/bl,0x23d404/b,0x25d418/bl False False referenced
+0x238bc4         4724    3 0x2458f4/b,0x25cfb0/b,0x25d1c4/b False False referenced
+0x23dbfc          997    2 0x25e568/bl,0x25e588/b       False False referenced
+0x23eb90         1156    2 0x259184/bl,0x2591c8/b       False False referenced
+0x23fda0          719    2 0x2587a8/b,0x258cf0/bl       False False referenced
+0x2408dc          656    2 0x258950/b,0x2597bc/bl       False False referenced
+0x241a38         2265    2 0x25adb0/b,0x25b7f0/bl       False False referenced
+0x245cdc         1830    1 0x260054/b                   False False referenced
+0x247974         2122    1 0x254cdc/b                   False False referenced
+0x249a9c         1131    1 0x254d00/b                   False False referenced
+0x24ac48         1766    1 0x254cd0/b                   False False referenced
+0x24c7e0         1159    1 0x254c58/b                   False False referenced
+0x24d9fc          898    1 0x254cb8/b                   False False referenced
+0x24e804          626    1 0x254ce8/b                   False False referenced
+0x24f1cc          557    1 0x254cf4/b                   False False referenced
+0x250228          773    1 0x254c7c/b                   False False referenced
+0x2513e8         3012    1 0x254cac/b                   False False referenced
+0x2542f8          563    1 0x254cc4/b                   False False referenced
+0x254bc4          703    1 0x260080/b                   False False referenced
+0x2556c0         2741    1 0x260068/b                   False False referenced
+0x258194         2269    1 0x26007c/b                   False False referenced
+0x25a508         2720    1 0x260040/b                   False False referenced
+0x25d580         2578    1 0x260078/b                   False False referenced
+0x264c9c         1628    3 0x18f3e0/bl,0x18f404/bl,0x190dbc/bl False False referenced
+0x28524c         1892    1 0x287098/bl                  False False referenced
+0x28865c         1230    7 0x288368/bl,0x288544/bl,0x2885a4/bl False False referenced
+0x28a770          795    1 0x28bae8/bl                  False False referenced
+0x28be9c         2868    6 0x28cdb0/bl,0x28ce58/bl,0x28cf0c/bl False False referenced
+0x28f0e4         1042    0 -                            False False ALL-CLEAR
+0x2911cc          776    1 0x292cf8/bl                  False False referenced
+0x292a10          586    2 0x292a0c/b,0x293424/b        False False referenced
+0x2956ac         1179    2 0x2997ec/bl,0x29fd34/bl      False False referenced
+0x297b2c          606    2 0x296038/bl,0x2975a0/bl      False False referenced
+0x298b6c         1707    4 0x288e44/bl,0x288ef4/bl,0x288f68/bl False False referenced
+0x29a618         1321    1 0x298dc4/bl                  False False referenced
+0x29c81c         3929    5 0x28e71c/bl,0x28e7e4/bl,0x28e838/bl False False referenced
+0x2a1914          758    1 0x29e52c/bl                  False False referenced
+0x2a24ec          511   30 0x28a4dc/bl,0x28a4ec/bl,0x28c000/bl False False referenced
+0x2a515c         1420    3 0x285480/bl,0x2a81dc/bl,0x2a828c/bl False False referenced
+0x2a678c         1409    1 0x2a83b4/bl                  False False referenced
+0x2ab1c8         1054    2 0x2996e4/bl,0x29fc0c/bl      False False referenced
+0x2ad628          770    1 0x2ca4a8/bl                  False False referenced
+0x2b03b4          754    1 0x2b1048/bl                  False False referenced
+0x2b1dd4          812    1 0x288a74/bl                  False False referenced
+0x2b2e88          841    5 0x2b4564/bl,0x2b45e8/bl,0x2b465c/bl False False referenced
+0x2b3ca0         1473    2 0x28dc68/bl,0x28dda0/bl      False False referenced
+0x2b872c         1106    1 0x2caff0/bl                  False False referenced
+0x2b9874         1209    1 0x2caf90/bl                  False False referenced
+0x2bab58          752    1 0x2b9cc4/bl                  False False referenced
+0x2bb97c          762    1 0x2bb794/bl                  False False referenced
+0x2bf178          923    1 0x2b480c/bl                  False False referenced
+0x2c09dc          871    1 0x2c27f8/bl                  False False referenced
+0x2c1b60          629    2 0x2c36a8/bl,0x2c36e8/bl      False False referenced
+0x2c2878          771    2 0x2b4a28/bl,0x2b4a84/bl      False False referenced
+0x2c58ec          788    1 0x2c2b7c/bl                  False False referenced
+0x2c653c         2391    1 0x2c4388/bl                  False False referenced
+0x2cc108          522    3 0x2cc034/bl,0x2cc0b8/bl,0x2cc9e0/bl False False referenced
+0x2cc930          526    1 0x2cc04c/b                   False False referenced
+0x2cd168         1127    2 0x2cf0f8/bl,0x2d392c/bl      False False referenced
+0x2ced70          523    2 0x2ced6c/b,0x2cf638/b        False False referenced
+0x2d1288          992    2 0x2ceee0/bl,0x2d39bc/bl      False False referenced
+0x2d30f4          504    2 0x2cef58/bl,0x2d39e4/bl      False False referenced
+0x2d431c          526    2 0x2d3e40/bl,0x2d420c/bl      False False referenced
+0x2d4fb4          767    5 0x2d4e5c/bl,0x2d50c8/bl,0x2d5134/bl False False referenced
+0x2d5bb0          702    1 0x2cb3e4/bl                  False False referenced
+0x2d66a8          729    3 0x2d5b70/bl,0x2d668c/b,0x2d7654/bl False False referenced
+0x2edee8         1360    0 -                            False False ALL-CLEAR
+0x2ef428         1385    0 -                            False False ALL-CLEAR
+0x2f09cc         1361    0 -                            False False ALL-CLEAR
+0x2f1f10         1384    0 -                            False False ALL-CLEAR
+0x2f34b0         1404    0 -                            False False ALL-CLEAR
+0x2f4aa0         1388    0 -                            False False ALL-CLEAR
+0x2f6050         1310    0 -                            False False ALL-CLEAR
+0x2f7604          705    0 -                            False False ALL-CLEAR
+0x2f8108          807    0 -                            False False ALL-CLEAR
+0x2f8da4          702    0 -                            False False ALL-CLEAR
+0x2f989c          785    0 -                            False False ALL-CLEAR
+0x2fa4e0          753    0 -                            False False ALL-CLEAR
+0x2fb0a4          656    0 -                            False False ALL-CLEAR
+0x2fbae4          672    0 -                            False False ALL-CLEAR
+0x2fc564          640    0 -                            False False ALL-CLEAR
+0x2fecf4          579    1 0x2cb648/bl                  False False referenced
+0x308764         1430    0 -                            False False ALL-CLEAR
+0x30a424         2385    0 -                            False False ALL-CLEAR
+0x319510          553    0 -                            False False ALL-CLEAR
+0x31bac4          884    0 -                            False False ALL-CLEAR
+0x31e0c0          578    0 -                            False False ALL-CLEAR
+0x3287a8          692    0 -                            False False ALL-CLEAR
+0x329278          881    0 -                            False False ALL-CLEAR
+0x32c460         1606    0 -                            False False ALL-CLEAR
+0x32e3b0         1057    0 -                            False False ALL-CLEAR
+0x346aac          695    0 -                            False False ALL-CLEAR
+0x348eb4          552    0 -                            False False ALL-CLEAR
+0x35940c          673    7 0x358fe8/bl,0x3590ac/bl,0x3594b8/bl False False referenced
+0x359fd0         1517   42 0x358efc/bl,0x359618/bl,0x3596fc/bl False False referenced
+0x35f46c         1258   45 0x359d58/bl,0x35af5c/bl,0x35b0f0/bl False False referenced
+0x360e64          609    2 0x35c230/b,0x35f638/b        False False referenced
+0x36719c          595    4 0x35c30c/bl,0x3660d8/bl,0x367240/bl False False referenced
+0x375d90          694    3 0x3757b0/bl,0x37595c/bl,0x377c64/bl False False referenced
+0x377100          625    4 0x375b10/bl,0x376924/b,0x376a20/b False False referenced
+
+functions: 137   instructions: 168664
+ALL-CLEAR : 30 fn / 29441 insns
+referenced: 107 fn / 139223 insns
+
+Largest ALL-CLEAR functions:
+    0x30a424  2385 insns
+    0x32c460  1606 insns
+    0x308764  1430 insns
+    0x2f34b0  1404 insns
+    0x2f4aa0  1388 insns
+    0x2ef428  1385 insns
+    0x2f1f10  1384 insns
+    0x2f09cc  1361 insns
+    0x2edee8  1360 insns
+    0x2f6050  1310 insns
+    0x32e3b0  1057 insns
+    0x28f0e4  1042 insns
+    0x31bac4  884 insns
+    0x329278  881 insns
+    0x2f8108  807 insns

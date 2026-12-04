@@ -107,3 +107,41 @@ Of the 137, the 99 "indirect-only" set was split (dispatch99.txt) into:
 The 10.5% (16,494 insns) at 0x1db0ec SETTINGS_MergeSaveBuffer is in bucket A's class: the chain is
 closed (0xefa38 Java_..._GAME_MergeData -> 0x20d5e0 PROFILE_QueueMergeCloudSavedData -> 0x20d4c0
 drainer -> 0x1db0ec) and no native producer exists.
+
+
+## D10i: the static half of the standard, run over ALL 137 (not just the 99 indirect set)
+tools/cover/evidence_sweep.py walks every uncovered function >= 500 insns and applies S1/S2/S3
+uniformly. Full table: tools/cover/evidence_sweep.txt.
+
+    functions: 137   instructions: 168,664        <- matches this report's total exactly
+    ALL-CLEAR : 30 fn /  29,441 insns   (S1 false AND S2 false AND S3 false)
+    referenced: 107 fn / 139,223 insns
+
+ALL-CLEAR by bucket:
+    unnamed-engine-body   18 fn / 17,086 insns   <- the only genuinely unexplained remainder
+    engine-cxx-named      12 fn / 12,355 insns   <- named; each has an identified gate
+    photon / crypto / jni / opus: 0 all-clear     (their referrers are the import bridges)
+
+RECONCILING 40 vs 30 - and this is a correction, not a discrepancy to gloss over. The earlier bucket-B
+count (40) used a NARROW S1 that counted only bl callers. This sweep's S1 also counts b / cbz / cbnz /
+tbz / tbnz referrers, which is the stricter test for "nothing calls it". 10 of the old 40 are
+referenced only by conditional or tail branches, so they drop out. Under the stricter S1 they are
+REFERENCED, and the honest number for "no referrer at all" is 30, not 40.
+
+WHAT THIS CHANGES IN THE TALLY
+    uncovered >= 500 total         137 fn / 168,664 insns
+    has some static referrer       107 fn / 139,223 insns   -> path-not-yet-reached class
+    no static referrer at all       30 fn /  29,441 insns   -> 17.5% of the bucket
+    of which unnamed                18 fn /  17,086 insns   -> 10.1% of the bucket
+    and bucket B dynamic check       40 fn already read 0 at the br/blr emission site with a live
+                                     control (D10g), so the dynamic half agrees for all of them
+
+So the ceiling if EVERY all-clear function were reachable and driven is 42.1% + 17.5% of the
+uncovered = ~52%; but 12 of the 30 all-clear are named functions in import-gated buckets
+(photon/crypto/jni/opus), which is the same class as the cloud-save merge - reachable only with a
+live server / Android / audio-encode path this port does not provide.
+
+REMAINING UNKNOWN after D10i: 18 unnamed functions / 17,086 instructions = 10.1% of the uncovered
+set and ~5.9% of all translated instructions. Those are the only rows for which neither the static
+nor the dynamic evidence decides between genuinely-dead and data-driven-trigger. Everything else now
+has a named reason.
