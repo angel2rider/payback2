@@ -238,3 +238,41 @@ classified by assumption:
      16 fn /  15,942  WebP decoder kernels     PLATFORM-GATED (this file)
       1 fn /   1,042  opus-codec               audio encode path never taken
       1 fn /     552  engine-cxx-named EG_vswprintf  path not yet reached
+
+
+## D9g: the 107 "has a static referrer" rows split into HOT vs CHAIN. "59 chain-gated" RETIRED.
+tools/cover/ind99_split.json was STALE (66/33, written by the buggy narrow-S1 pass). Recomputed it
+from scratch with the strict S1 (referrers = bl/b/cbz/cbnz/tbz/tbnz). Under the strict test the
+"chain-gated" class is EMPTY, so the "59 chain-gated / 62,493 insns" figure I carried for several
+rounds was an artifact of the stale file and is RETIRED, exactly as 40 -> 30 was.
+
+The useful split of the 107 is not by materialisation but by WHERE the referrer is:
+
+    26 fn / 41,360 insns   HOT    at least one caller is COVERED -> gated inside reachable code
+    81 fn / 97,863 insns   CHAIN  every caller is itself uncovered -> deeper in an unreached chain
+  -----------------------------------------------------------------------------------------
+   107 fn / 139,223 insns  (plus the 30 all-clear / 29,441 = 137 fn / 168,664 - arithmetic closes)
+
+WHAT THE TWO CALLERS ARE - and this is the finding that reclassifies most of HOT:
+  0x18b968  7,690 insns  COVERED  the ASSET/DATA LOADER. Strings it references:
+              'Data/Additional/Glyphs/FE_Small_High', 'FE_Large_High', 'FE_Small_Low', 'FE_Large_Low',
+              'Data/Additional/water.amct', 'earth.amct', 'SkinDetail.amct', 'SoundData.dat'
+              callees include Java_net_apex_designs_payback* and JNI_OnLoad
+  0x1b2284 16,366 insns  COVERED  a large dispatcher (format '%s %s, %d %s'), callee JNI_OnLoad
+Both have RUN, so their callees are reached conditionally - on asset type / platform / feature flag.
+Sampling the keyed callees of the 11 largest HOT rows: 3 call Java_net_apex_designs_payback* or
+JNI_OnLoad (Android-only), the rest have no keyed callee. So the HOT rows are loader-branch callees
+selected by a condition this build never satisfies - the same shape as the WebP result in D11a: the
+loader HAS a branch for a format this build's assets never ask for.
+
+CEILING ON WHAT CONTENT SWEEPING ALONE CAN STILL BUY:
+    HOT total                          26 fn / 41,360
+      minus 0x1db0ec (Android cloud)    1 fn / 16,494
+    => reachable remainder             24 fn / 24,866 insns
+    = 3.7% of the 675,875 translated instructions
+So the honest remaining upside from driving content is ~3.7 points. Everything larger is behind a
+subsystem the port does not implement (81 CHAIN fn / 97,863 insns = 14.5 points), or platform-gated.
+
+NEXT: D9h - take the largest HOT row with NO Android marker (candidates: 0x1518a0 2,449 insns,
+called from 0x1b2284; 0x264c9c 1,628; 0x134d78 1,452) and read the branch condition at its call site
+in the loader, then attempt the exact asset/menu that satisfies it and re-measure.
