@@ -482,6 +482,29 @@ Notes that matter for anyone extending this:
   (b) drive the engine's own link (0x130a54 with the voice's own id/rate) from the
       sink pump when a record is live.
   Copying records into the bank from JS is NOT a fix and stays ruled out.
+- **The live mixer found, and my previous framing of 0x1311b4 was wrong.** Counts in a
+  clean match: 0x1311b4 = 736, and inside its body 0x1314e8 = 101,040 while 0x131288
+  and 0x1313b8 = 0. So 0x1311b4 is NOT a one-shot spawner - it runs per frame and calls
+  0x1314e8 per voice. Retract "multi spawner"; call it the multi-voice mixer.
+- **0x1314e8's one interesting callee is 0x130978, and 0x130978 is 2 instructions:**
+      0x130978 adrp x8,#0x3a7000
+      0x13097c strh w0,[x8,#8]      ; *(u16*)0x3a7008 = (u16)x0
+      0x130980 ret
+  Called 101,040 times from the live mixer with the voice's own value in w0 - a hot
+  per-voice parameter setter. It is NOT the flip: the flip (0x1309f0) belongs to the
+  separate function at 0x130984, and 0x130978 is its own tiny function that merely
+  sits adjacent. Adjacency in this .so does not imply shared function - functions are
+  small and densely packed, so "nearest preceding branch target" is only a guess.
+- **MY CAPTURE WAS WRONG FOR THESE ADDRESSES - third measurement bug, recorded.**
+  The probe overwrote x0/lr for EVERY thread that owns the export, including idle
+  instances whose value is 0, so 0x1311b4 / 0x1314e8 reported x0=0 and lr=0. That is
+  my bug, not evidence that the mixer gets a NULL context. 0x130a54 read correctly
+  only because every instance had run it. Fix next round: take x0/lr from the thread
+  with the MAXIMUM count, never from an instance with count 0.
+- **Next round, concrete:** with the capture fixed, read x0 at 0x1314e8 (is the mixer
+  context real?) and at 0x130978 (what value is being set 101k times), and find the
+  reader of 0x3a7008 - that reader is the consumer that should turn these voices into
+  samples, and it is the most likely place the multi path diverges from the bank.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the
