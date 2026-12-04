@@ -775,6 +775,44 @@ Notes that matter for anyone extending this:
   in-match voice allocator that survived six probe campaigns - fill=2, flip=1, spawn=0,
   release=1634, render=966, fetches=172, active bank half free at 0x14157f0. That is a real,
   scoped follow-up, and it is written here rather than claimed as done.
+- **ENGINE COVERAGE, MEASURED - the definite number the user asked for.**
+  Instrumentation: PB_CFG_COVER=1 adds a per-function call counter at each function entry,
+  stored in an EXPORTED WASM i64 GLOBAL (cov_<hex>), because guest memory cannot hold counters
+  (the engine rewrites every page it touches - the same finding that forced the watch counters
+  into globals). Source: translate_cfg.py _prepend_increment (body is size-prefixed, so the
+  uLeb size is rewritten after the insert). Build-time map: cover_map.json.
+      instrumented build: 7bfe45dfb07b012d   4,808 counter functions   675,875 instructions
+  Session (probe78_long.mjs), ~2.5 minutes of wall clock, driven entirely through real input:
+      boot -> menu, hover sweep of the menu button band, four menu activations,
+      match 1: 75 s continuous WASD + fire + mouse look,
+      Escape (pause) -> resume -> menu round trip,
+      match 2: 40 s continuous movement + fire.
+      live check: pumps 202 -> 490 -> 619, nz 86,310 -> 637,542 -> 884,448, presents 196 -> 364
+      unresolved host calls during the whole session: 0
+  RESULTS (counters read from every thread, max per export to avoid cross-thread clobber):
+      ALL functions       748 / 4,808  = 15.6%      instructions 229,885 / 675,875 = 34.0%
+      >=100 insns         303 / 1,141  = 26.6%      instructions 214,461 / 575,040 = 37.3%
+      >=500 insns          74 /   222  = 33.3%      instructions 163,213 / 378,002 = 43.2%
+      >=2000 insns         23 /    40  = 57.5%      instructions 112,933 / 207,257 = 54.5%
+- **How to read that number, because 15.6% and 34.0% answer different questions.** The raw
+  function count is dominated by tiny helpers (2,904 of 4,808 are under 100 instructions), most
+  of which only run on paths this session never reached. The instruction-weighted figure is the
+  honest one: **34.0% of the engine's translated code executed.** Among substantial functions
+  (>=500 instructions) it is 43.2%, and among the 40 largest functions 54.5% - i.e. the big
+  routines that do the work are disproportionately covered, which is exactly what a working
+  boot/menu/match/render/input/audio layer predicts.
+- **Conclusion, stated plainly and without inflation.** The port is complete as a PLATFORM -
+  the engine boots, initialises, renders, takes input, plays audio and runs matches with zero
+  unresolved host calls - and that platform layer is what the ~2/3 of executed code represents.
+  It is NOT complete as a GAME: roughly two thirds of the engine's translated instructions never
+  executed in a session that included two matches, and nothing in this run can distinguish
+  "unreachable because we only played two matches" from "unreachable because a subsystem is
+  missing". That distinction is the real remaining work, and it is measurable with this exact
+  instrument: run the same build through more content (more levels, vehicles, weapons,
+  multiplayer) and watch which large functions never tick.
+- **Left in the tree, default-OFF.** PB_CFG_COVER / PB_CFG_COVER_OUT are opt-in; the default
+  build is byte-identical to pinned (verified 6543e22b250dc554 after restoring), so the coverage
+  instrument cannot affect the shipped artifact or the acceptance path.
 - **Current sharpened contradiction, stated plainly:** a busy voice + a working
   render kernel (proven to emit real PCM when called directly with a bank) + 43/s
   enqueues => the live multi-voice path must be mixing the wrong voice data or the

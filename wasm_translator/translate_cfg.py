@@ -31,10 +31,45 @@ import os
 import re
 import struct
 import capstone
+import json
 
 import translate as T
 
 _FIX_FLIP = bool(os.environ.get("PB_CFG_FIX_FLIP"))  # experimental: see AUDIO_INPUT_COMPLETION.md
+# PB_CFG_COVER=1: per-function call counters in exported wasm i64 globals (cov_<hex>).
+# Guest memory cannot hold counters - the engine rewrites every page it touches - so the
+# counters live in globals and JS reads them through the export table.
+_COVER = bool(os.environ.get("PB_CFG_COVER"))
+_COVER_OUT = os.environ.get("PB_CFG_COVER_OUT")
+
+
+def _uleb_read(b, i):
+    v = 0
+    sh = 0
+    while True:
+        x = b[i]
+        i += 1
+        v |= (x & 0x7F) << sh
+        if not (x & 0x80):
+            return v, i
+        sh += 7
+
+
+def _prepend_increment(body, gi):
+    """Insert `global.get gi; i64.const 1; i64.add; global.set gi` after the local
+    declarations.  The body carries its own uLeb size prefix (build_cfg_body returns
+    uLeb(len)+body), so the size must be rewritten after the insert."""
+    b = bytes(body)
+    size, i = _uleb_read(b, 0)
+    body_start = i
+    n, i = _uleb_read(b, i)                 # run count
+    for _ in range(n):
+        _, i = _uleb_read(b, i)             # locals in this run
+        i += 1                              # valtype
+    inc = bytes([0x23]) + T.uLeb(gi) + bytes([0x42, 0x01, 0x7c, 0x24]) + T.uLeb(gi)
+    payload = b[body_start:i] + inc + b[i:]
+    assert len(payload) == size + len(inc), (len(payload), size, len(inc))
+    return T.uLeb(len(payload)) + payload
 
 
 BRANCH_MN = {"b", "cbz", "cbnz", "tbz", "tbnz", "ret", "br", "blr"}
@@ -660,6 +695,10 @@ def build_module(ranges, data, so=None, preserve_state=False,
         nglobals = max(nglobals, G_GUEST_PC + 1)
     if _WATCH_SLOTS:
         nglobals = max(nglobals, G_WATCH_BASE + 6 * len(_WATCH_SLOTS))
+    g_cover = 0
+    if _COVER:
+        g_cover = max(nglobals, G_WATCH_BASE + 6 * len(_WATCH_SLOTS), G_GUEST_PC + 1) + 8
+        nglobals = g_cover + len(funcs)
     globals_sec = T.section(6, T.vec(
         [b"\x7e\x01" + T.i64const(0) + bytes([T.END]) for _ in range(32)] +
         [b"\x7d\x01" + b"\x43" + b"\x00\x00\x00\x00" + bytes([T.END]) for _ in range(32)] +
@@ -677,6 +716,8 @@ def build_module(ranges, data, so=None, preserve_state=False,
                                   trap_unsupported=trap_unsupported,
                                   scene_abi=scene_abi, yield_import=scene_abi,
                                   switches=switches, islands=islands)
+        if _COVER:
+            body = _prepend_increment(body, g_cover + len(codes))
         codes.append(body)
         if stats_out is not None:
             stats_out.setdefault("blocks", {})[addr] = nb
@@ -695,6 +736,14 @@ def build_module(ranges, data, so=None, preserve_state=False,
         exports.append(bytes([len(name)]) + name + bytes([kind]) + T.uLeb(idx))
     for i, (addr, _) in enumerate(funcs):
         add_export(("f_" + hex(addr)[2:]).encode(), 0, func_base + i)
+    if _COVER:
+        for i, (addr, insns) in enumerate(funcs):
+            add_export(("cov_" + hex(addr)[2:]).encode(), 3, g_cover + i)
+        if _COVER_OUT:
+            with open(_COVER_OUT, "w") as f:
+                json.dump({"functions": {"%x" % a: len(ins) for a, ins in funcs},
+                           "total_functions": len(funcs),
+                           "total_instructions": sum(len(ins) for _, ins in funcs)}, f)
     add_export(b"memory", 2, 0)
     for i in range(32):
         add_export(f"g{i}".encode(), 3, i)
