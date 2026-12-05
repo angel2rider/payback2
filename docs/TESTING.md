@@ -1,0 +1,65 @@
+# Testing and verification
+
+Run commands from the repository root unless a working directory is shown. Record the host, browser/device, engine artifact identity, command, exit status, and limitations with every acceptance result.
+
+## Core automated suite
+
+```bash
+cd web && npm test
+```
+
+Runs JavaScript syntax checks, unit/regression tests, and the Unicorn ELF loader check. The latest recorded baseline was 195 passing checks/assertions; the number is not a substitute for inspecting the current run output.
+
+## Static browser build
+
+```bash
+python3 wasm_translator/build_scene.py
+node wasm_translator/validate_scene_boot.mjs
+```
+
+Requires Python dependencies used by the translator (including Capstone and pyelftools) and a Node version supporting the JSPI path. The boot validator checks translated startup and lifecycle; it does not prove full gameplay or feature parity.
+
+Serve the browser build:
+
+```bash
+python3 -m http.server 8011 --bind 127.0.0.1
+```
+
+Open `http://127.0.0.1:8011/web/translated/` in a supported Chrome build. For the full route, use PLAY → Campaign → Crook → One Man Army and verify the match, not only the menu.
+
+## Focused browser checks
+
+```bash
+node wasm_translator/test_opensl_audio.mjs
+node web/translated/test_desktop_controls.mjs
+node web/translated/mobile_acceptance.mjs
+```
+
+The mobile harness is browser/device emulation. It does not establish Android hardware or iOS Safari/WebKit compatibility. Synthetic gamepad tests do not establish physical controller compatibility.
+
+## Native checks
+
+```bash
+bash port/tests/verify_gl_errors.sh
+bash port/tests/verify_native_audio.sh
+```
+
+These build/run the native track and verify the specific GL/audio contracts named by each script. Launch the actual native game with `./play_native.sh` for manual gameplay acceptance.
+
+## Visual acceptance
+
+`node web/translated/acceptance.mjs` is the strict visual acceptance harness. It requires approved reference images and an artifact hash configuration. A `no-references` rejection is an environment/setup failure, not a pass and not evidence that the scene is visually correct. Do not weaken the gate to make it green; supply approved references and the expected artifact identity.
+
+## Coverage investigations
+
+See `tools/cover/README.md` and `tools/cover/bucket_report.md`. The coverage harness is for identifying executed/unexecuted guest code and testing reachability hypotheses. Dynamic coverage is session-dependent. Negative reachability claims require a proven instrumentation point and a positive control in the same session; follow the evidence standard documented in the report.
+
+## Acceptance evidence checklist
+
+- [ ] Exact engine and generated artifact identity (SHA-256 where applicable)
+- [ ] Host OS/architecture and browser/device version
+- [ ] Test command or repeatable manual route
+- [ ] Exit status and relevant measured output
+- [ ] Real device vs emulator/synthetic distinction
+- [ ] Known limitations and untested conditions
+- [ ] Regression gate linked from the roadmap

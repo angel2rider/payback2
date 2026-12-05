@@ -1,7 +1,9 @@
 # Payback 2 — Native Port Handoff (Superseded by Web Port Plan)
 
+> **Historical research (2026-10-20).** This is not the current project status or a task list. Some implementation details and next steps are obsolete. Use the root [README](../../README.md), [architecture](../ARCHITECTURE.md), and [roadmap](../PORTING_ROADMAP.md) for current guidance.
+
 > [!NOTE]
-> **Direction Change:** The standalone macOS porting track described below has been **superseded by the Web Build plan (WebAssembly + WebGPU / WebGL2)** documented in [README.md](file:///Users/thegt/Downloads/payback/README.md).
+> **Direction Change:** The standalone macOS porting track described below has been **superseded by the Web Build plan (WebAssembly + WebGPU / WebGL2)** documented in [README.md](../../README.md).
 > All reverse-engineering discoveries, JNI mappings, BSS/arena structures, and live-oracle GOT resolutions documented in this file remain the authoritative foundation for the WebAssembly shims. The active MuMu emulator on `127.0.0.1:16384` continues to serve as the live ground-truth oracle.
 
 **Objective (Historical):** run `libpayback2.so`'s own ARM64 code natively on macOS (Apple Silicon),
@@ -579,7 +581,7 @@ waits for the next wake (input / more app cmds) before it starts its world.
 
 The harness proved the control flow; the port must now supply real implementations.
 
-**Import surface (authoritative): `SHIM_MANIFEST.md`** — merged from *two* truth sources:
+**Import surface (authoritative): `../reference/SHIM_MANIFEST.md`** — merged from *two* truth sources:
 
 1. 144 undefined symbols in `.rela.plt`/`.rela.dyn` (NDK APIs, EGL/GL, math,
    a few libc, logging, OpenSL);
@@ -635,8 +637,8 @@ Non-import work the port must do (all learned from the harness):
    Undefined syms → shim targets; defined syms → `base + st_value + addend`.
 2. `.init_array` (9 entries; all-zero in the file — fill happens via RELATIVE relocs,
    read post-reloc), then `JNI_OnLoad(javaVM, NULL)` → expect `0x10006`.
-3. Seed `[0x3b2120] = env`, `[0x3b2208] = methodID` (§11.3).
-4. `initializeNativeCode(env, activity, "Payback 2", "2.106.16", <vc>, assetMgr, 0, 0)`
+3. Seed `0x3b2120 = env`, `0x3b2208 = methodID` (§11.3).
+4. `initializeNativeCode(env, activity, "Payback 2", "2.106.16", vc, assetMgr, 0, 0)`
    with the Game constructor's real argument registers.
 5. Drive the lifecycle natives in order (all 5 verified working in run8):
    `onStartNative(0x31D0A8)`, `onResumeNative(0x31D0C0)`,

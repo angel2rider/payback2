@@ -102,7 +102,7 @@ Notes that matter for anyone extending this:
   (1,302,159 B), so in-match music is mixed from data decoded out of that one
   file rather than streamed per track - which fits the frozen read counter.
 - **Prime suspect, from the repo's own handoff doc: the `SoundData` serializer
-  still stalls on web.** `WEB_PORT_HANDOFF.md:401` records the browser run
+  still stalls on web.** `../research/WEB_PORT_HANDOFF.md:401` records the browser run
   "timed out at tick90 while still decoding SoundData", and the extended run
   reaching tick109 only after executing the formerly failing block's real memcpy
   before trapping at the *next* long block entry `0x101daddc`. A serializer that

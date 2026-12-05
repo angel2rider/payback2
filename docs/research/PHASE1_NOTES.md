@@ -1,7 +1,9 @@
 # Phase 1 Working Notes — Payback 2 Porting
 
+> **Historical research (2026-10-20).** Early findings and proposed next steps are preserved for context; some assumptions were superseded. See the current [architecture](../ARCHITECTURE.md) and [roadmap](../PORTING_ROADMAP.md).
+
 > [!NOTE]
-> Project focus transitioned to a **Web Port (WebAssembly + WebGPU/WebGL2)**. See [README.md](file:///Users/thegt/Downloads/payback/README.md) for the current architectural roadmap.
+> Project focus transitioned to a **Web Port (WebAssembly + WebGPU/WebGL2)**. See [README.md](../../README.md) for the current architectural roadmap.
 
 Goal: Re-implement the Android OS layer underneath `libpayback2.so` using WebAssembly and WebGPU for the browser.
 

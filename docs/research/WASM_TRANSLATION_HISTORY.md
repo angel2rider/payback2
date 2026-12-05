@@ -1,5 +1,7 @@
 # What "translate the engine to WebAssembly" actually requires
 
+> **Historical plan and progress log (through 2026-11-28).** Current architecture and completion criteria live in [architecture](../ARCHITECTURE.md) and [the porting roadmap](../PORTING_ROADMAP.md). Do not use old status snapshots below as current measurements.
+
 Plain-language explanation and an honest project plan.
 
 ## The situation
@@ -116,7 +118,7 @@ or a well-scoped open-source project with several contributors.
 The Mac's CPU speaks the same instruction language as the game, so no
 translation is needed at all. `./play_native.sh` runs the real engine with
 ANGLE graphics and native mouse/keyboard. It is the only currently playable
-build and is documented in `PAYBACK_NATIVE_PLAYABLE.md`.
+build and is documented in `../../README.md`.
 
 ## Status update — 2026-11-27 (static translation)
 

@@ -1,13 +1,15 @@
 # Payback 2 Draw/Input Audit — Read-only Runtime Review
 
+> **Historical scoped audit (2026-11-07).** This is evidence from a limited investigation, not a current implementation status report. Re-check current source and [the roadmap](../PORTING_ROADMAP.md) before acting on it.
+
 Updated: 2026-11-07. This is an independent scoped audit, **not a playable-scene
 claim**. The parent owns shared runtime/map fixes. This pass only creates this
-note, [the client-index adapter](<web/client_index_bridge.js>) and
-[its tests](<web/tests/test_client_index_bridge.js>).
+note, [the client-index adapter](<../../web/client_index_bridge.js>) and
+[its tests](<../../web/tests/test_client_index_bridge.js>).
 
 ## Evidence and boundary
 
-Target [patched native engine](<web/engine/libpayback2.so>): 38,570,288 bytes,
+Target [patched native engine](<../../web/engine/libpayback2.so>): 38,570,288 bytes,
 ELF64 little-endian AArch64, SHA-256:
 
 ```text
@@ -15,8 +17,8 @@ ELF64 little-endian AArch64, SHA-256:
 ```
 
 Addresses below are **raw ELF virtual addresses**; guest = raw + `0x10000000`.
-Observed evidence: existing [browser log](<web/comparison_fixed_browser.log>) /
-[report](<web/comparison_fixed_report.log>), local source reads, `objdump`, Python
+Observed evidence: existing [browser log](<../../web/comparison_fixed_browser.log>) /
+[report](<../../web/comparison_fixed_report.log>), local source reads, `objdump`, Python
 pyelftools and Capstone 5.0.7. The REA skill/recovery guide was loaded; MCP is
 absent and native providers were already reported unavailable. No installation,
 configuration repair, browser/server launch, native engine execution, commit,
@@ -35,9 +37,9 @@ and calls `eglSwapBuffers` repeatedly before a map initializer fault at guest
 `0x10260088`. It records **zero actual draw dispatches**. A loading swap is not
 proof of rendered game geometry.
 
-The active [worker draw handlers](<web/wasm_engine_worker.js>) increment
+The active [worker draw handlers](<../../web/wasm_engine_worker.js>) increment
 `drawCallCount` before invoking `gl.drawArrays` / `gl.drawElements`. The
-[GLES bridge](<web/gles_bridge.js>) does not replace those draw handlers. Its
+[GLES bridge](<../../web/gles_bridge.js>) does not replace those draw handlers. Its
 replacement for `glClearColor` prevents the old worker's clear-color increment
 from being active. Thus a rejected WebGL draw would still increment the counter;
 zero points to **unreached draw dispatch**, not demonstrated attribute/texture
@@ -75,7 +77,7 @@ load, register copy or pointer ADD into X5 in that census. Native samples:
   stride28, offsets0,12,16,20,24; unsigned-short indexed draw at offset0.
 - `0x11d758..0x11d7c8`: VBO/EBO pair, stride28, offsets0/16, indexed offset0.
 
-The [worker's attribute dispatcher](<web/wasm_engine_worker.js>) passing X5 as a
+The [worker's attribute dispatcher](<../../web/wasm_engine_worker.js>) passing X5 as a
 WebGL offset is appropriate for these paths. A general client-vertex adapter
 would be speculative now. Watch actual bindings on first use rather than
 staging every low/zero pointer or confusing a buffer-upload pointer with a
@@ -103,14 +105,14 @@ is inconsistent with the evident native-array source. The supported conclusion
 is an intended client-index path requiring **EBO-null** at runtime. Verify the
 binding on entry; do not presume every indexed call is client memory.
 
-The [current draw handler](<web/wasm_engine_worker.js>) passes native X3 directly
+The [current draw handler](<../../web/wasm_engine_worker.js>) passes native X3 directly
 to WebGL, which only accepts an EBO offset. This is a concrete compatibility gap
 when those two routes execute. It does not explain current zero dispatches,
 because the routes have not yet been observed executing.
 
 ### Safe isolated adapter
 
-[client_index_bridge.js](<web/client_index_bridge.js>) exposes:
+[client_index_bridge.js](<../../web/client_index_bridge.js>) exposes:
 
 ```js
 const indices = self.installClientIndexBridge({
@@ -177,7 +179,7 @@ fault is fixed:
 
 ## 5. Current GLES state, resources and shader handling
 
-The [GLES bridge](<web/gles_bridge.js>) fixes S0..S3 floats, uniform vectors,
+The [GLES bridge](<../../web/gles_bridge.js>) fixes S0..S3 floats, uniform vectors,
 image ninth-on-stack args, ETC1->ETC2/CPU fallback, mipmaps, typed/aligned transfers,
 shader/query/log lengths and binding reverse IDs. Its version strings truthfully
 advertise GLES2/GLSL1.00 over WebGL. Existing resource maps are reused.
@@ -185,7 +187,7 @@ advertise GLES2/GLSL1.00 over WebGL. Existing resource maps are reused.
 Core/OES VAO handlers share one map and return proper WebGL objects. No direct
 named VAO or eglGetProcAddress PLT calls were found in the bounded import/direct
 census; this does not exclude indirect routes. Default-VAO VBO paths are valid.
-The [worker](<web/wasm_engine_worker.js>) resolves known extension names through
+The [worker](<../../web/wasm_engine_worker.js>) resolves known extension names through
 its shim map and rejects autogenerated fallback names. Fragment default precision
 keeps leading #version/#extension/comments ahead of precision; existing float
 precision is retained. All58 observed shaders compiled, so do not treat those
@@ -197,7 +199,7 @@ and deferred shader/program deletion is not modeled completely. Bind helpers
 silently turn unknown guest IDs into null; log unexpected IDs if a normal VBO
 path unexpectedly appears unbound. Do not preemptively rewrite working resources.
 
-The latest [browser log](<web/comparison_fixed_browser.log>) contains
+The latest [browser log](<../../web/comparison_fixed_browser.log>) contains
 `[GLES bridge glTexSubImage2D] Negative image dimensions` before map loading.
 The bridge correctly reads width X4/height X5 as signed32 and ninth pointer [SP].
 A one-shot diagnostic should retain GP/W0..7, SP/[SP], LR/PC and exact source
@@ -207,20 +209,20 @@ that shared handler.
 
 ## 6. Input coverage and responsiveness boundary
 
-The [app transport](<web/app.js>) captures pointer IDs, pressure/buttons/tool,
+The [app transport](<../../web/app.js>) captures pointer IDs, pressure/buttons/tool,
 modifiers and timestamps; scales CSS canvas coordinates to logical width/height;
 filters hover without capture; handles UP/CANCEL/lostcapture plus window blur and
 hidden visibility. Canvas is focusable, touchAction none. The canvas is currently
-1920x1080 and [native-window shims](<web/wasm_engine_worker.js>) are hardcoded to
+1920x1080 and [native-window shims](<../../web/wasm_engine_worker.js>) are hardcoded to
 that size; no resized-surface/device-scale correctness claim is made.
 
-Main timeOrigin is passed on INIT and the [worker](<web/wasm_engine_worker.js>)
+Main timeOrigin is passed on INIT and the [worker](<../../web/wasm_engine_worker.js>)
 normalizes DOM timeStamp into worker monotonic epoch. Pointer/key handling queues
-only, not fake Java or reentrant emu_start. The [input buffer bridge](<web/input_bridge.js>)
+only, not fake Java or reentrant emu_start. The [input buffer bridge](<../../web/input_bridge.js>)
 uses two bounded owned buffers and correct recovered byte layouts; UP includes
 the released contact and CANCEL fans out per contact. Both motion/key counts
 must clear before buffer reuse. Unknown/overflow input returns false rather than
-corrupting a header. Detailed [ABI evidence](<WEB_INPUT_ABI.md>) is corroborated:
+corrupting a header. Detailed [ABI evidence](<../reference/WEB_INPUT_ABI.md>) is corroborated:
 
 - `0xea3b4` calls PLT `0x378850` / GOT `0x38f9d0` swap.
 - `0xeb158` calls clear-motion `0x378860` / GOT `0x38f9d8`.
@@ -245,7 +247,7 @@ pump flips Y using height-1-y then calls raw `0x1404c8` and converts coordinates
 Log these globals/current orientation along with source canvas X/Y before
 compensating a second time in JS. A direct unit test cannot establish rotation.
 
-[runEngineLoop](<web/wasm_engine_worker.js>) currently executes TWO main slices of
+[runEngineLoop](<../../web/wasm_engine_worker.js>) currently executes TWO main slices of
 10,000,000 instructions plus active background slices in one worker task. Logs
 show main slices around1.1s when fast and much slower under load. Incoming input
 cannot be handled until that task returns, so this is a concrete seconds-scale
@@ -269,8 +271,8 @@ quanta. The playable milestone remains **a real native scene plus responsive
 input**, not READY, shader links, texture uploads, synthetic frontend fallback,
 audio test ping or eglSwapBuffers alone.
 
-Without OffscreenCanvas, the [frontend](<web/app.js>) currently renders only
-[GraphicsBackend](<web/webgpu_renderer.js>)'s synthetic fullscreen WGSL pattern
+Without OffscreenCanvas, the [frontend](<../../web/app.js>) currently renders only
+[GraphicsBackend](<../../web/webgpu_renderer.js>)'s synthetic fullscreen WGSL pattern
 or animated clear. The worker then has no GL canvas/context. This fallback must
 be labeled unsupported/demo or replaced with actual native draw transport;
 it is not a native game display and should never establish completion.

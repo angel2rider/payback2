@@ -2,13 +2,13 @@
 
 Updated: 2026-11-07. **Static recovery plus isolated marshaling tests, not a
 claim of working browser gameplay.** This pass owns only this new note,
-[input_bridge.js](<web/input_bridge.js>), and
-[test_input_bridge.js](<web/tests/test_input_bridge.js>). Worker/package/app and
+[input_bridge.js](<../../web/input_bridge.js>), and
+[test_input_bridge.js](<../../web/tests/test_input_bridge.js>). Worker/package/app and
 existing handoff integration belongs to the parent task.
 
 ## 1. Evidence identity and limits
 
-Target: patched [libpayback2.so](<web/engine/libpayback2.so>), ELF64 little-endian
+Target: patched [libpayback2.so](<../../web/engine/libpayback2.so>), ELF64 little-endian
 AArch64, 38,570,288 bytes, SHA-256:
 
 ```text
@@ -33,10 +33,10 @@ REA retained Evidence IDs:
   parsing; VA-to-file mapping uses file-backed PT_LOAD ranges.
 - Capstone over all file-backed `SHF_EXECINSTR` sections for direct `B`/`BL`
   references to the swap/clear definitions and PLTs (`skipdata` enabled).
-- Existing [WEB_PORT_HANDOFF.md](<WEB_PORT_HANDOFF.md>), relevant sections of
-  [NATIVE_PORT_HANDOFF.md](<NATIVE_PORT_HANDOFF.md>), the
-  [worker](<web/wasm_engine_worker.js>), [app input transport](<web/app.js>), and
-  [native driver](<port/src/main.c>) / [native JNI model](<port/src/jni_env.c>).
+- Existing [WEB_PORT_HANDOFF.md](<../research/WEB_PORT_HANDOFF.md>), relevant sections of
+  [NATIVE_PORT_HANDOFF.md](<../research/NATIVE_PORT_HANDOFF.md>), the
+  [worker](<../../web/wasm_engine_worker.js>), [app input transport](<../../web/app.js>), and
+  [native driver](<../../port/src/main.c>) / [native JNI model](<../../port/src/jni_env.c>).
 
 No APK/DEX analysis, native target execution, browser/server start, install,
 commit/reset, or proprietary artifact modification was performed. This layout
@@ -107,7 +107,7 @@ The `V` wrappers construct the AAPCS64 32-byte `va_list`:
 wrappers initialize `gr_offs=-40`, `vr_offs=-128`; integer getter parameters
 (axis, pointer index, history index) are supplied through that list. Float
 results must come back in **S0**, not X0. The earlier shifted-slot claim in
-[NATIVE_PORT_HANDOFF.md](<NATIVE_PORT_HANDOFF.md>) §6 is superseded by its later
+[NATIVE_PORT_HANDOFF.md](<../research/NATIVE_PORT_HANDOFF.md>) §6 is superseded by its later
 canonical-slot correction and these actual instructions.
 
 Both converters lazily build cached method IDs. Helper raw `0x31e9c8` reads
@@ -327,13 +327,13 @@ Indirect/generated calls are outside this bounded negative claim.
 
 ## 6. Why the existing host models are insufficient
 
-The [worker's original input handlers](<web/wasm_engine_worker.js>) destructure
+The [worker's original input handlers](<../../web/wasm_engine_worker.js>) destructure
 coordinates/key code but call the wrappers using the same dummy jobject. Its
 JNI integer/float getter slots are not populated with the event getters above,
 so there is no marshaling of x/y, pointerCount, key action, or keyCode.
 
-The [native driver](<port/src/main.c#L57-L130>) and
-[native JNI model](<port/src/jni_env.c#L460-L496>) are useful source corroboration,
+The [native driver](<../../port/src/main.c#L57-L130>) and
+[native JNI model](<../../port/src/jni_env.c#L460-L496>) are useful source corroboration,
 not proof of correct key delivery:
 
 - Motion state supplies one pointer, no history, source `0x1002`, per-method
@@ -347,11 +347,11 @@ not proof of correct key delivery:
 
 No dedicated `native/` or `harness/` directory was found; the relevant existing
 input model is in the linked `port/src` files, with a JNI copy under
-[web/native_shims/jni_env.c](<web/native_shims/jni_env.c>).
+[web/native_shims/jni_env.c](<../../web/native_shims/jni_env.c>).
 
 ## 7. Isolated browser bridge and integration contract
 
-[input_bridge.js](<web/input_bridge.js>) is a classic script installing
+[input_bridge.js](<../../web/input_bridge.js>) is a classic script installing
 `globalThis.PaybackInputBridge` (or `self.PaybackInputBridge` in a Worker).
 It does not import ESM, alter guest registers, call Java wrappers, patch native
 code, inspect global app addresses, or touch DOM/server/tool configuration.
@@ -471,7 +471,7 @@ marshaling and queue behavior, not real menu/game response.
 Remaining unknowns / deliberately unimplemented:
 
 1. Actual browser rendering/input response and gameplay: blocked by the broader
-   runtime/render work in [WEB_PORT_HANDOFF.md](<WEB_PORT_HANDOFF.md>); not tested
+   runtime/render work in [WEB_PORT_HANDOFF.md](<../research/WEB_PORT_HANDOFF.md>); not tested
    here and not proven by a READY/Engine Running HUD.
 2. Keyboard gameplay controls beyond BACK release: ignored by the examined pump.
 3. Historical motion sampling: exact owning layout recovered, but bridge emits

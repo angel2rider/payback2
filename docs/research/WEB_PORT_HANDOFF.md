@@ -1,5 +1,7 @@
 # Payback 2 Web Port — Active Handoff
 
+> **Historical handoff (last updated 2026-11-27).** Despite the original title, this is not the active handoff. It documents the earlier emulator-based browser implementation and contains superseded status/next steps. The current browser path is the static AArch64-to-WASM build described in [architecture](../ARCHITECTURE.md) and [the roadmap](../PORTING_ROADMAP.md).
+
 > **Continuation in progress (2026-11-07):** §11 supersedes the blocker hypothesis
 > and implementation status below. The original section is retained as baseline
 > evidence. A playable browser scene is still unverified.
@@ -339,7 +341,7 @@ Read these before broad changes:
 
 - `README.md` — web architecture and high-level plan
 - `NATIVE_PORT_HANDOFF.md` — recovered lifecycle, thread, JNI, and GOT facts
-- `SHIM_MANIFEST.md` — authoritative 268-symbol import surface
+- `../reference/SHIM_MANIFEST.md` — authoritative 268-symbol import surface
 - `PHASE1_NOTES.md` — early ELF/asset findings
 
 The most relevant established facts are:
@@ -412,17 +414,17 @@ pass's measured history. Work is ongoing; **not playable yet**.
 
 Reproducible local evidence (ignored logs/dumps, never commit game payloads):
 
-- [CPU baseline log](<web/cpu_baseline.log>): first exception followed by old retries.
-- [Bounded-heap CPU log](<web/cpu_bounded_heap.log>): first-fault-only trace.
-- [Fault capture log](<web/cpu_fault_capture.log>): exact SIMD state and dump location.
-- [Fault snapshot](<oracle_dumps/web_fault_1794031756617.json>): guest registers,
+- [CPU baseline log](<../../web/cpu_baseline.log>): first exception followed by old retries.
+- [Bounded-heap CPU log](<../../web/cpu_bounded_heap.log>): first-fault-only trace.
+- [Fault capture log](<../../web/cpu_fault_capture.log>): exact SIMD state and dump location.
+- Fault snapshot (not retained in this checkout): guest registers,
   three memory regions and relevant SIMD metadata; contains proprietary bytes.
-- [CPU probe](<web/tests/worker_cpu_probe.mjs>),
-  [snapshot replay](<web/tests/replay_guest_fault.mjs>), and
-  [exact block comparison](<web/tests/probe_translation_block.mjs>) are source-only helpers.
-- [Verified split-block log](<web/translation_probe_verified.log>) records exact
+- [CPU probe](<../../web/tests/worker_cpu_probe.mjs>),
+  [snapshot replay](<../../web/tests/replay_guest_fault.mjs>), and
+  [exact block comparison](<../../web/tests/probe_translation_block.mjs>) are source-only helpers.
+- [Verified split-block log](<../../web/translation_probe_verified.log>) records exact
   single-step/split equivalence and failing unsplit execution; the
-  [after-memcpy log](<web/translation_after_copy.log>) independently verifies
+  [after-memcpy log](<../../web/translation_after_copy.log>) independently verifies
   the later copy stage using original preceding execution, not synthetic seeds.
   CPU-only probes
   explicitly model benign GL success queries to reach initialization; they do
@@ -431,7 +433,7 @@ Reproducible local evidence (ignored logs/dumps, never commit game payloads):
 
 ### Boot and allocation fixes
 
-The [worker](<web/wasm_engine_worker.js>) now:
+The [worker](<../../web/wasm_engine_worker.js>) now:
 
 1. Applies all 1,511 `R_AARCH64_ABS64` relocations in addition to RELATIVE,
    GLOB_DAT and JUMP_SLOT, including addends and SHN_ABS handling.
@@ -447,7 +449,7 @@ The [worker](<web/wasm_engine_worker.js>) now:
 
 ### Rendering and input integration
 
-- [GLES bridge](<web/gles_bridge.js>) overrides incorrect/missing handlers in place:
+- [GLES bridge](<../../web/gles_bridge.js>) overrides incorrect/missing handlers in place:
   FP S0–S3 ABI, uniforms, compressed ETC1 upload/ETC2 mapping or CPU ETC1 fallback,
   mipmaps, pixel transfer layout/alignment, readback, deletion, stencil/color/
   separate blend, VAOs and attribute binding. Existing maps are reused.
@@ -456,20 +458,20 @@ The [worker](<web/wasm_engine_worker.js>) now:
   through EGL and shader precision preserves #version/#extension ordering.
   Client-side vertex arrays
   and non-ETC1 CPU compression decoders remain outside this module's coverage.
-- [Math bridge](<web/math_bridge.js>) supplies all 21 manifest libm imports and
+- [Math bridge](<../../web/math_bridge.js>) supplies all 21 manifest libm imports and
   common counterparts (58 names), returning correct S0/D0 bits without changing
   X0. sincos uses independent FP-angle and X0/X1 output-pointer arguments.
   strtof/strtod implement bounded C-locale parsing with target-format rounding
   and endptr writes. Long-double/wchar conversions are explicitly unsupported,
   not silently returned as doubles; unexpected shim exceptions now surface.
-- [Input bridge](<web/input_bridge.js>) publishes exact recovered GameActivity
+- [Input bridge](<../../web/input_bridge.js>) publishes exact recovered GameActivity
   buffers, without fake Java objects or re-entering Unicorn. Three explicit
   named overrides win over the module's own swap/clear definitions.
-- [Input ABI evidence](<WEB_INPUT_ABI.md>) records all raw addresses, layouts,
+- [Input ABI evidence](<../reference/WEB_INPUT_ABI.md>) records all raw addresses, layouts,
   ownership and limitations. Motion stride `0x6e0`, pointer stride `0xd0`, key
   stride `0x40`; eight contacts; zero historical pointers. CANCEL must be one
   record per contact because this game's consumer cancels only a selected ID.
-- [App transport](<web/app.js>) forwards IDs/timestamps/pressure/modifiers,
+- [App transport](<../../web/app.js>) forwards IDs/timestamps/pressure/modifiers,
   captures pointers, handles cancellation/focus loss, and scales CSS coordinates
   to surface pixels. Native key handling is evidenced only for BACK on release;
   canonical WASD/arrow records do not establish keyboard driving.
@@ -485,28 +487,28 @@ math +12 client-index), with separate heap/ELF/shader/branch/instruction checks;
 pipeline tests passed. These are ABI/runtime-unit checks, **not proof of playable
 browser rendering**.
 
-The [browser probe](<web/tests/browser_probe.mjs>) uses an already-installed
+The [browser probe](<../../web/tests/browser_probe.mjs>) uses an already-installed
 Puppeteer driver selected by `PB_BROWSER_DRIVER` and an owned Chrome instance;
 no dependency/browser download occurs. Headless Chrome consistently exited after
 ~32 seconds even on about:blank, independent of the game or long polling. Visible
 Chrome (`--headless=false`) passed a 75-second idle comparison and a real game
 run through tick109. No sandbox or browser settings were changed.
 
-That [real headful capture](<web/headful_runtime_report.log>) confirmed 21 ETC1
+That [real headful capture](<../../web/headful_runtime_report.log>) confirmed 21 ETC1
 uploads sent as ETC2 on the actual GPU, six pixel uploads, linked native glyph
 shaders, one presentation, **zero actual draw calls**, and an all-black canvas.
 The initial scalar-XTN experiment still trapped at `0x101dac88`; this is a failed
 CPU workaround, not a playable scene. The first exact-split run
-[report](<web/block_split_runtime_report.log>) reached tick90 without errors,
+[report](<../../web/block_split_runtime_report.log>) reached tick90 without errors,
 with 21 actual ETC2 uploads, six pixel uploads and 288 sincos calls, but timed
 out before the serializer and had zero draws. Machine load made decoding much
-slower than baseline. The 12-minute [extended browser report](<web/block_split_extended_report.log>)
+slower than baseline. The 12-minute [extended browser report](<../../web/block_split_extended_report.log>)
 reached tick109 and passed the original packed-state block + memcpy, then trapped
 at the next long block `0x101daddc` (LR also `0x101daddc`). The first native split
 fix is verified in full Chromium execution; there are still zero actual draws.
 The owned test browser closed cleanly. A process exit0 is not a playable result.
 Both serializer copy stages now pass exact register/byte-equivalence replays.
-[The subsequent full-browser report](<web/serializer_fixed_report.log>) verifies
+[The subsequent full-browser report](<../../web/serializer_fixed_report.log>) verifies
 all 16 splits through the real native serializer and its caller, then reaches a
 new trap at guest `0x10213d70` (LR `0x1020f67c`) outside the serializer. Both
 serializer fixes are now full-runtime verified. This run included a page reload
@@ -519,29 +521,29 @@ The raw `0x213d70..0x213f78` routine is 131 straight-line instructions reading
 passes, one long block reproduces the WASM trap, and 11 B/original-ADD/B splits
 preserve all GP/Q registers, NZCV/FP state and input bytes for zeros, all-100,
 alternating-threshold and NaN/Inf inputs. Expected weights are read from original
-instruction immediates, not guessed. [Comparison block tests](<web/tests/test_native_compare_block.js>)
-pass; [the proof log](<web/comparison_block_probe.log>) records scores 0/1000/485/295.
+instruction immediates, not guessed. [Comparison block tests](<../../web/tests/test_native_compare_block.js>)
+pass; [the proof log](<../../web/comparison_block_probe.log>) records scores 0/1000/485/295.
 Those 11 splits are now installed, using only flag-preserving GPR ADD-immediates
 (the helper still rejects ADDS, PC-relative instructions, branches and vector
-loads/stores). Total 27 native split thunks. [Full browser validation](<web/comparison_fixed_report.log>)
+loads/stores). Total 27 native split thunks. [Full browser validation](<../../web/comparison_fixed_report.log>)
 now passes all prior failures, completes scene/runtime initialization and enters
 map6 loading, with 58 successful native shader compilations/29 program links and
 multiple presented loading frames (still zero actual draw calls). It next traps
 at guest `0x10260088`, the native map-table initializer called after decoding
 `6.ref.pak`. Heap high water `0x241a21b0` is within mapped limit `0x26000000`.
 The map-table initializer is another 260-instruction straight-line native
-routine. [Exact native tests](<web/tests/test_native_map_table.js>) reproduce the
+routine. [Exact native tests](<../../web/tests/test_native_map_table.js>) reproduce the
 long-block trap; 24 original offset-mode Q-pair-store thunks preserve every
 GP/Q register, FP/NZCV state, coefficient/input bytes and the complete initialized
-tables for zero, max-uint16, ramp and mixed inputs. [Proof log](<web/map_table_probe.log>)
+tables for zero, max-uint16, ramp and mixed inputs. [Proof log](<../../web/map_table_probe.log>)
 records all cases. Those 24 splits are installed in the checked near-code arena
 (total 51 native splits); the helper accepts only this proved Q-store form,
 not arbitrary vector operations, branch/address/literal or writeback modes.
-[Full-browser validation](<web/map_table_fixed_report.log>) now reaches tick171,
+[Full-browser validation](<../../web/map_table_fixed_report.log>) now reaches tick171,
 passing map-table initialization and further map decoding before trapping at
 `0x1026e8d0` (triangle bounding-record construction). All prior block fixes are
 full-runtime verified. That 68-instruction float min/max/metadata block now has
-[eight exact scalar FP-store splits](<web/tests/test_native_bounding_record.js>),
+[eight exact scalar FP-store splits](<../../web/tests/test_native_bounding_record.js>),
 validated against stepping for finite, duplicate, NaN/Inf and mixed vertices.
 GP/Q/flags and every metadata/input/output byte agree. Total 59 native splits.
 
@@ -553,31 +555,31 @@ crossed different stack frames and skipped 26 textures, six opaque map textures,
 forced STOP concealed bad unwinding. Both hooks were removed together; original
 character-initializer BL and loading TBNZ now run. Startup/scheduler fake READY=1
 and unrelated BUSY writes were removed. Native loader/resource helpers own flags
-again; read-only milestones remain. [Loading-flow tests](<web/tests/test_loading_control_flow.js>)
+again; read-only milestones remain. [Loading-flow tests](<../../web/tests/test_loading_control_flow.js>)
 verify original calls/waits and no PC/SP/flag mutation from diagnostics.
 
 More restored native workers can spawn: background stacks now map lazily in a
 separate checked arena instead of aliasing UI/game stacks; bounded capacity and
-allocation failures return EAGAIN without a fake thread. [Stack tests](<web/tests/test_thread_stacks.js>)
+allocation failures return EAGAIN without a fake thread. [Stack tests](<../../web/tests/test_thread_stacks.js>)
 verify all 32 isolated slots and failure handling.
 
 Two real native draw wrappers use client INDEX arrays despite normal VBO vertex
-paths. [The client-index bridge](<web/client_index_bridge.js>) stages those indices
+paths. [The client-index bridge](<../../web/client_index_bridge.js>) stages those indices
 only when EAB is unbound, chains the actual draw/counter with a host-only X3 view,
 and restores the current-VAO EBO in finally. Bound-EBO paths remain unchanged.
-Its [12 regression cases](<web/tests/test_client_index_bridge.js>) pass. No speculative
+Its [12 regression cases](<../../web/tests/test_client_index_bridge.js>) pass. No speculative
 client-vertex-array rewrite was made; zero draws before runtime completion is
 not evidence of a rejected draw. GLES warnings now capture exact args/stack/LR
 without weakening validation (a negative texture-subimage warning needs evidence).
 
-[Bulk-memory tests](<web/tests/test_bulk_memory_shims.js>) cover >32MiB calloc/realloc
+[Bulk-memory tests](<../../web/tests/test_bulk_memory_shims.js>) cover >32MiB calloc/realloc
 copying: the former silent drop/clamp was removed, sizes are bounded, memory errors
 propagate, and realloc retains old allocation on invalid sizes/failure.
 
-An [original-loader browser run](<web/native_loader_restored_browser.log>) reached tick 167
+An [original-loader browser run](<../../web/native_loader_restored_browser.log>) reached tick 167
 (passed map-table initialization, map decoding, and asset loading) before crashing
 at 0x10195620 (raw 0x1955f0) where X20 is corrupted during AAsset_read calls.
-A diagnostic hook captures X20 state; [x20_diag_browser.log](<web/x20_diag_browser.log>)
+A diagnostic hook captures X20 state; [x20_diag_browser.log](<../../web/x20_diag_browser.log>)
 is in progress. The crash is likely from callee-saved register (X19-X28) corruption
 across PLT calls to JavaScript shims that don't preserve them.
 
@@ -594,7 +596,7 @@ The static server is managed at `http://127.0.0.1:8000/` while this task runs.
 ### 12.1 Playable native path found
 `./play_native.sh` runs the real `.so` natively via `port/pbnative` with ANGLE and
 native input. Verified full menu and in-game rendering after clicking PLAY. See
-`PAYBACK_NATIVE_PLAYABLE.md`. This is the fastest path to a working game on this
+`../../README.md`. This is the fastest path to a working game on this
 arm64 host; the web port below remains the browser goal.
 
 ### 12.2 Restored documented web fixes
@@ -736,9 +738,9 @@ inside .bss* (`0x1156c000`) — the guest branched to a data address and spun fo
 29k ticks. This is a corrupt function pointer in game state, upstream of every
 individual fault patched so far. It is not a single instruction or shim bug.
 Further emulator patching is unlikely to help; translating the engine to WASM
-(`WASM_TRANSLATION_PLAN.md`) is the cleaner path. That path now has a working
+(`WASM_TRANSLATION_HISTORY.md`) is the cleaner path. That path now has a working
 CFG translator and a translated JNI_OnLoad boot probe — see the status update
-at the end of `WASM_TRANSLATION_PLAN.md`.
+at the end of `WASM_TRANSLATION_HISTORY.md`.
 
 **VP8L fault — current best fix (2026-11-23 late):** REA/objdump analysis showed
 the "corrupt Huffman pointers" were valid grown-heap addresses and the same

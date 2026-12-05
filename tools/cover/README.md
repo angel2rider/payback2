@@ -2,6 +2,10 @@
 
 Measures how much of `libpayback2.so`'s translated code actually executes.
 
+This is a session-dependent measurement, not a port-completion score. The current
+triage and evidence standard are in [bucket_report.md](bucket_report.md); rerun
+the commands below before treating the baseline numbers as current.
+
     PB_CFG_COVER=1 PB_CFG_COVER_OUT=tools/cover/cover_map.json python3 wasm_translator/build_scene.py
     cp wasm_translator/scene.wasm /tmp/pbtools-c/scene_cover.wasm   # instrumented, NEVER ship
     python3 wasm_translator/build_scene.py                          # restore pinned

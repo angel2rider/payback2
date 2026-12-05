@@ -8,7 +8,7 @@ import test from "node:test";
 
 const WEB_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SOURCE = fs.readFileSync(path.join(WEB_DIR, "math_bridge.js"), "utf8");
-const MANIFEST = fs.readFileSync(path.join(WEB_DIR, "..", "SHIM_MANIFEST.md"), "utf8");
+const MANIFEST = fs.readFileSync(path.join(WEB_DIR, "..", "docs", "reference", "SHIM_MANIFEST.md"), "utf8");
 function fixture(config = {}) {
   const memory = new Uint8Array(128 * 1024), registers = new Map(), writes = [], reads = [], regWrites = [];
   const uc = {};

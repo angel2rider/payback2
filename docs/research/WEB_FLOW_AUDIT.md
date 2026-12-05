@@ -1,11 +1,13 @@
 # Payback 2 forced-flow audit — original native ownership
 
+> **Historical scoped audit (2026-11-07).** Preserve its static-analysis evidence, but do not treat its status or suggested next steps as current. See [the current architecture](../ARCHITECTURE.md) and [roadmap](../PORTING_ROADMAP.md).
+
 Updated 2026-11-07. Read-only static audit for the parent web-port task. **No
 browser, native execution, replay, shared-source edit, or playable claim.**
 
 ## Evidence boundary
 
-Target: [patched engine](<web/engine/libpayback2.so>), 38,570,288-byte AArch64 ELF,
+Target: [patched engine](<../../web/engine/libpayback2.so>), 38,570,288-byte AArch64 ELF,
 SHA-256 `400228b627c15ce24bd04b7fd77d391ede3b25147ac3d2df2e313ee27466b7fd`.
 Raw addresses are ELF virtual addresses; guest = `0x10000000 + raw`.
 
@@ -14,7 +16,7 @@ is unavailable as recorded in [the active handoff](<WEB_PORT_HANDOFF.md#L366>);
 no installation/configuration was attempted. Evidence is local `objdump`,
 existing Python ELF parsing, and Capstone over file-backed executable sections,
 not REA retained Evidence IDs. Source corroboration comes from the current
-[worker](<web/wasm_engine_worker.js>) and [native handoff](<NATIVE_PORT_HANDOFF.md>).
+[worker](<../../web/wasm_engine_worker.js>) and [native handoff](<NATIVE_PORT_HANDOFF.md>).
 
 ## 1. The broad fast jump crosses function/stack boundaries
 
@@ -79,20 +81,20 @@ The relocation addends recover these output cells:
 
 | Loader call raw | Asset basename | Published pointer raw |
 |---|---|---|
-| `229a14` | [ObjNewVertData.dat](<web/assets/Data/Additional/ObjNewVertData.dat>) | `1a26360` |
-| `229a28` | [ObjVertData.dat](<web/assets/Data/Additional/ObjVertData.dat>) | `1a26368` |
-| `229a48` | [ObjSkinnedTriData.dat](<web/assets/Data/Additional/ObjSkinnedTriData.dat>) | `1a26350` |
-| `229a68` | [ObjSkinnedVertData.dat](<web/assets/Data/Additional/ObjSkinnedVertData.dat>) | `1a26348` |
-| `229a88` | [ObjMorphData.dat](<web/assets/Data/Additional/ObjMorphData.dat>) | `1a26340` |
-| `229aa8` | [ObjLightingDiffData.dat](<web/assets/Data/Additional/ObjLightingDiffData.dat>) | `1a26358` |
-| `229ad8` | [ObjTriData.dat](<web/assets/Data/Additional/ObjTriData.dat>) | `1a26370` |
-| `229aec` | [ObjHullVertData.dat](<web/assets/Data/Additional/ObjHullVertData.dat>) | `1a26378` |
-| `229b00` | [ObjHullTriData.dat](<web/assets/Data/Additional/ObjHullTriData.dat>) | `1a26380` |
-| `229b14` | [ObjHullEdgeData.dat](<web/assets/Data/Additional/ObjHullEdgeData.dat>) | `1a26388` |
-| `229b34` | [SkinBaseHullVertData.dat](<web/assets/Data/Additional/SkinBaseHullVertData.dat>) | `1a26390` |
-| `229b48` | [SkinBaseHullTriData.dat](<web/assets/Data/Additional/SkinBaseHullTriData.dat>) | `1a26398` |
-| `229b5c` | [SkinBaseHullEdgeData.dat](<web/assets/Data/Additional/SkinBaseHullEdgeData.dat>) | `1a263a0` |
-| `229b70` | [MapRouteData.dat](<web/assets/Data/Additional/MapRouteData.dat>) | `24945c0` |
+| `229a14` | [ObjNewVertData.dat](<../../web/assets/Data/Additional/ObjNewVertData.dat>) | `1a26360` |
+| `229a28` | [ObjVertData.dat](<../../web/assets/Data/Additional/ObjVertData.dat>) | `1a26368` |
+| `229a48` | [ObjSkinnedTriData.dat](<../../web/assets/Data/Additional/ObjSkinnedTriData.dat>) | `1a26350` |
+| `229a68` | [ObjSkinnedVertData.dat](<../../web/assets/Data/Additional/ObjSkinnedVertData.dat>) | `1a26348` |
+| `229a88` | [ObjMorphData.dat](<../../web/assets/Data/Additional/ObjMorphData.dat>) | `1a26340` |
+| `229aa8` | [ObjLightingDiffData.dat](<../../web/assets/Data/Additional/ObjLightingDiffData.dat>) | `1a26358` |
+| `229ad8` | [ObjTriData.dat](<../../web/assets/Data/Additional/ObjTriData.dat>) | `1a26370` |
+| `229aec` | [ObjHullVertData.dat](<../../web/assets/Data/Additional/ObjHullVertData.dat>) | `1a26378` |
+| `229b00` | [ObjHullTriData.dat](<../../web/assets/Data/Additional/ObjHullTriData.dat>) | `1a26380` |
+| `229b14` | [ObjHullEdgeData.dat](<../../web/assets/Data/Additional/ObjHullEdgeData.dat>) | `1a26388` |
+| `229b34` | [SkinBaseHullVertData.dat](<../../web/assets/Data/Additional/SkinBaseHullVertData.dat>) | `1a26390` |
+| `229b48` | [SkinBaseHullTriData.dat](<../../web/assets/Data/Additional/SkinBaseHullTriData.dat>) | `1a26398` |
+| `229b5c` | [SkinBaseHullEdgeData.dat](<../../web/assets/Data/Additional/SkinBaseHullEdgeData.dat>) | `1a263a0` |
+| `229b70` | [MapRouteData.dat](<../../web/assets/Data/Additional/MapRouteData.dat>) | `24945c0` |
 
 It also skips helper calls `228af0` (`229ab8`), `1cecb0` (`229b80`), `233304`
 (`229b8c`), `271c00` (`229b9c`, with S0 seeded), and `2809e0` (`229ba0`). Full
