@@ -1,6 +1,8 @@
 # Research archive
 
-These documents preserve valuable reverse-engineering evidence, historical handoffs, experiments, and superseded plans. They are **not** the source of truth for current project status or instructions. Check [the current roadmap](../PORTING_ROADMAP.md), [architecture](../ARCHITECTURE.md), and [agent rules](../../AGENTS.md) first.
+These documents preserve valuable reverse-engineering evidence, historical handoffs, experiments, and superseded plans. They are **not** the source of truth for current project status or instructions. Check [the current roadmap](../PORTING_ROADMAP.md), [architecture](../ARCHITECTURE.md), [the plan](../../PLAN.md) and [agent rules](../../AGENTS.md) first.
+
+Some relative links here point at emulator-era scripts and logs that have since been removed from the tree. A dead link in this directory means "that file no longer exists", not "the evidence is invalid" — what is preserved is the measurement and the reasoning above it.
 
 | Document | What it preserves | How to use it |
 |---|---|---|

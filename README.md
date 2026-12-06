@@ -14,10 +14,12 @@ Status is evidence-based, not a percentage guess. A feature is complete only whe
 ## Start here
 
 1. Read [AGENTS.md](AGENTS.md) for repository rules and agent workflow.
-2. Read [CONTRIBUTING.md](CONTRIBUTING.md) before changing code.
-3. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the current system map.
-4. Read [docs/PORTING_ROADMAP.md](docs/PORTING_ROADMAP.md) to select and track the next milestone.
-5. Read [docs/TESTING.md](docs/TESTING.md) for commands and evidence requirements.
+2. Read [PLAN.md](PLAN.md) for the ordered backlog and pick the next unblocked item.
+3. Read [docs/AGENT_PLAYBOOK.md](docs/AGENT_PLAYBOOK.md) for build, run, measure commands and the known traps.
+4. Read [CONTRIBUTING.md](CONTRIBUTING.md) before changing code.
+5. Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the current system map.
+6. Read [docs/PORTING_ROADMAP.md](docs/PORTING_ROADMAP.md) for the definition of 100%.
+7. Read [docs/TESTING.md](docs/TESTING.md) for commands and evidence requirements.
 
 ## Run the ports
 
@@ -50,7 +52,9 @@ node wasm_translator/validate_scene_boot.mjs
 
 | Document | Purpose |
 |---|---|
+| [PLAN.md](PLAN.md) | Ordered backlog: what to do next and how each item is proven |
 | [AGENTS.md](AGENTS.md) | Mandatory working rules for coding agents |
+| [Agent playbook](docs/AGENT_PLAYBOOK.md) | Build, run and measure commands, plus measured traps |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Human and agent contribution workflow |
 | [Architecture](docs/ARCHITECTURE.md) | Current runtime paths, key directories and boundaries |
 | [Porting roadmap](docs/PORTING_ROADMAP.md) | Definition of 100%, milestones, status and acceptance gates |

@@ -8,7 +8,7 @@ Port the original Payback 2 Android ARM64 engine to the declared macOS and brows
 
 ## Before changing anything
 
-1. Read this file, `CONTRIBUTING.md`, `docs/ARCHITECTURE.md`, and the relevant roadmap item in `docs/PORTING_ROADMAP.md`.
+1. Read this file, `PLAN.md` (the ordered backlog), `docs/AGENT_PLAYBOOK.md` (build/run/measure and the known traps), `CONTRIBUTING.md`, `docs/ARCHITECTURE.md`, and the relevant roadmap item in `docs/PORTING_ROADMAP.md`.
 2. Inspect `git status --short`, recent history, and the exact files/call paths involved. Preserve pre-existing user changes.
 3. Read the nearest subsystem tests and any applicable reference documents. Treat `docs/research/` as historical evidence, not as current instructions.
 4. State the hypothesis, scope, expected behaviour, and how success will be measured. For multi-step work, maintain a short task plan.
@@ -48,6 +48,8 @@ Use only these status labels: `NOT STARTED`, `IN PROGRESS`, `BLOCKED`, `PASS (SC
 ## Documentation ownership
 
 - `README.md`: short current overview and entry points only.
+- `PLAN.md`: the ordered backlog — what to do next and each item's acceptance criterion.
+- `docs/AGENT_PLAYBOOK.md`: operational how-to (build, run, measure) and measured traps. Not a status source.
 - `docs/PORTING_ROADMAP.md`: single source of truth for goals, milestones, status, and acceptance gates.
 - `docs/ARCHITECTURE.md`: current architecture only.
 - `docs/TESTING.md`: current commands and test scope.
