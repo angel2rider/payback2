@@ -71,6 +71,8 @@ timeout 60 node validate_lifecycle.mjs
 # Full, reproducible FDE + scene-ABI artifact (default build_scene.py profile).
 # Build before the tests that read scene.wasm.
 python3 build_scene.py
+python3 test_scene_build_modes.py
+node --test test_scene_instrumentation.mjs
 # Focused scheduler-quantum regression: one genuine translated AArch64 loop.
 python3 translate_cfg.py --file scheduler_loop.bin --ranges 0:5 --out scheduler_loop.wasm \
   --scene-abi --preserve-state --internal-calls

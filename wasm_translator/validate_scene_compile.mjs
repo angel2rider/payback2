@@ -45,6 +45,14 @@ const imports = WebAssembly.Module.imports(mod);
 const exports = WebAssembly.Module.exports(mod);
 const inames = imports.map((i) => `${i.module}.${i.name}`);
 const enames = exports.map((e) => e.name);
+const diagnosticExports = enames.filter((name) =>
+  /^(cov_|indw_|pb_instrumented|watch_|watchlr_|watchx0_|watchx8_|watchx14_|watchx25_)/.test(name));
+const allowInstrumented = process.env.PB_ALLOW_INSTRUMENTED === "1";
+check("artifact instrumentation policy",
+  allowInstrumented || diagnosticExports.length === 0,
+  allowInstrumented
+    ? `explicitly allowed ${diagnosticExports.length} diagnostic exports`
+    : `${diagnosticExports.length} diagnostic exports (set PB_ALLOW_INSTRUMENTED=1 only for coverage/probe artifacts)`);
 check("env.host_call ABI", inames.includes("env.host_call"));
 check("env.memory shared import", inames.includes("env.memory"));
 check("env.yield import", inames.includes("env.yield"));

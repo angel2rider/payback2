@@ -127,6 +127,85 @@ export class ConditionWaitError extends Error {
   }
 }
 
+/** Diagnostic-export prefixes emitted by instrumented translations
+ *  (translate_cfg.py PB_CFG_COVER -> cov_*, PB_CFG_INDWATCH -> indw_*,
+ *  PB_CFG_WATCH -> watch_/watchlr_/watchx0_/watchx8_/watchx14_/watchx25_*).
+ *  Instrumented modules are valid for coverage tooling but are refused in
+ *  production by default; `opts.allowInstrumented === true` is the only bypass. */
+export const INSTRUMENTED_EXPORT_PREFIXES = Object.freeze([
+  "cov_", "indw_", "pb_instrumented",
+  "watch_", "watchlr_", "watchx0_", "watchx8_", "watchx14_", "watchx25_",
+]);
+
+/** Bounded caps for the instrumentation record: a hostile module cannot
+ *  inflate stats/provenance with an unbounded name list. */
+const INSTRUMENTATION_MAX_NAMES = 32;
+const INSTRUMENTATION_NAME_MAX_LEN = 128;
+
+/** The instrumentation prefix an exported symbol name carries, or null. */
+export function instrumentedExportPrefix(name) {
+  if (typeof name !== "string") return null;
+  for (const p of INSTRUMENTED_EXPORT_PREFIXES) if (name.startsWith(p)) return p;
+  return null;
+}
+
+/** Scan `WebAssembly.Module.exports(module)` output for diagnostic exports.
+ *  Pure and bounded; returns a JSON-safe summary for stats/provenance. */
+export function scanInstrumentation(moduleExports, { allowInstrumented = false } = {}) {
+  const list = Array.isArray(moduleExports) ? moduleExports : [];
+  const counts = Object.create(null);
+  for (const p of INSTRUMENTED_EXPORT_PREFIXES) counts[p] = 0;
+  const names = [];
+  let instrumentedExports = 0;
+  let namesTruncated = false;
+  for (const entry of list) {
+    const name = typeof entry?.name === "string" ? entry.name : "";
+    const prefix = instrumentedExportPrefix(name);
+    if (!prefix) continue;
+    instrumentedExports++;
+    counts[prefix]++;
+    if (names.length < INSTRUMENTATION_MAX_NAMES) {
+      names.push({
+        name: name.length > INSTRUMENTATION_NAME_MAX_LEN
+          ? name.slice(0, INSTRUMENTATION_NAME_MAX_LEN) + "…" : name,
+        kind: typeof entry?.kind === "string" ? entry.kind : null,
+        prefix,
+      });
+    } else {
+      namesTruncated = true;
+    }
+  }
+  return {
+    instrumented: instrumentedExports > 0,
+    allowed: instrumentedExports === 0 || allowInstrumented === true,
+    allowInstrumented: allowInstrumented === true,
+    totalExports: list.length,
+    instrumentedExports,
+    counts: { ...counts },
+    names,
+    namesTruncated,
+    maxNames: INSTRUMENTATION_MAX_NAMES,
+    prefixes: [...INSTRUMENTED_EXPORT_PREFIXES],
+  };
+}
+
+/** Raised when an instrumented module is used without allowInstrumented===true. */
+export class InstrumentedModuleError extends Error {
+  constructor(instrumentation) {
+    const found = Object.entries(instrumentation?.counts || {})
+      .filter(([, n]) => n > 0).map(([p, n]) => `${p}=${n}`).join(", ");
+    super(
+      `refusing instrumented scene.wasm: ${instrumentation?.instrumentedExports ?? 0} ` +
+      `diagnostic export(s) [${found}]; instrumented builds ` +
+      `(${INSTRUMENTED_EXPORT_PREFIXES.join("/")}*) are not production-safe. ` +
+      `Rebuild a clean module or pass allowInstrumented===true ` +
+      `(opts.allowInstrumented; browser ?allowInstrumented=1; ` +
+      `validate_scene_boot PB_ALLOW_INSTRUMENTED=1).`);
+    this.name = "InstrumentedModuleError";
+    this.instrumentation = instrumentation;
+  }
+}
+
 class BudgetError extends Error {
   constructor(label) {
     super(`${label} host-call budget exhausted`);
@@ -198,6 +277,9 @@ export function audioFaultPolicy(error, consecutiveErrors = 1) {
  * @param {string|URL} [opts.webUrl] base URL for bridge scripts
  * @param {object} [opts.internalCalls] extra address -> export name/function map
  * @param {object} [opts.layout] guest layout overrides
+ * @param {boolean} [opts.allowInstrumented] allow diagnostic cov_/indw_/watch_*
+ *   exports; `=== true` is the ONLY bypass of the production instrumentation
+ *   guard.  Bounded details are recorded in stats.instrumentation regardless.
  */
 export async function createSceneRuntime(opts = {}) {
   if (!opts.wasmBytes || !opts.elfBytes) {
@@ -224,6 +306,9 @@ export async function createSceneRuntime(opts = {}) {
       keyConsumed: 0, dispatchCount: 0, clearCount: 0, swapCount: 0,
       gameClearCount: 0, dispatches: [], clears: [], gameClears: [], swaps: [] },
     joins: [], spawns: [], openSLEvents: [],
+    // Bounded instrumentation scan (see scanInstrumentation); null until the
+    // module is compiled.  Clean modules record an empty, instrumented:false scan.
+    instrumentation: null,
   };
   // Native SYS_gettid is never 0, and must stay distinct from pthread handles.
   const threadTids = new Map();
@@ -317,6 +402,16 @@ export async function createSceneRuntime(opts = {}) {
   let dispatch = () => { throw new Error("host_call before runtime is ready"); };
   const host = (...args) => dispatch(...args);
   const module = await WebAssembly.compile(asView(opts.wasmBytes));
+  // ---- production instrumentation guard -----------------------------------
+  // An instrumented build (cov_*/indw_*/watch_* diagnostic exports emitted by
+  // translate_cfg.py) must never silently boot in production.
+  // opts.allowInstrumented === true is the ONLY bypass; the bounded scan is
+  // recorded in stats.instrumentation regardless.  Clean modules are unaffected.
+  const allowInstrumented = opts.allowInstrumented === true;
+  const instrumentation = scanInstrumentation(WebAssembly.Module.exports(module),
+    { allowInstrumented });
+  stats.instrumentation = instrumentation;
+  if (!instrumentation.allowed) throw new InstrumentedModuleError(instrumentation);
   const imports = WebAssembly.Module.imports(module);
   const hasImport = (name, kind) => imports.some((i) =>
     i.module === "env" && i.name === name && i.kind === kind);

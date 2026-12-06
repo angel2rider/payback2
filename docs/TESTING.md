@@ -14,10 +14,15 @@ Runs JavaScript syntax checks, unit/regression tests, and the Unicorn ELF loader
 
 ```bash
 python3 wasm_translator/build_scene.py
+python3 wasm_translator/test_scene_build_modes.py
+node --test wasm_translator/test_scene_instrumentation.mjs
+node wasm_translator/validate_scene_compile.mjs
 node wasm_translator/validate_scene_boot.mjs
 ```
 
 Requires Python dependencies used by the translator (including Capstone and pyelftools) and a Node version supporting the JSPI path. The boot validator checks translated startup and lifecycle; it does not prove full gameplay or feature parity.
+
+Normal scene validation and launchers reject coverage/watch instrumentation. Use `PB_ALLOW_INSTRUMENTED=1` only for a deliberate Node coverage/probe validation, or `?allowInstrumented=1` only for the coverage browser harness. `scene_manifest.json` records the effective instrumentation configuration and artifact hash.
 
 Serve the browser build:
 

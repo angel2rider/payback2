@@ -46,6 +46,10 @@ const STEP_BUDGET = Number(QUERY.get("stepBudget") || 250000);
 // ?audio=0 restores the pre-existing silent OpenSL path exactly: the object
 // model still counts buffers, nothing is copied out and no callback fires.
 const AUDIO_ENABLED = QUERY.get("audio") !== "0";
+// Production instrumentation guard: a scene.wasm built with diagnostic
+// cov_*/indw_*/watch_* exports is refused unless explicitly opted in.
+// ?allowInstrumented=1 is the ONLY bypass (off by default).
+const ALLOW_INSTRUMENTED = QUERY.get("allowInstrumented") === "1";
 const EXPECTED_SHA = (QUERY.get("expectedSha256") || "").toLowerCase();
 const EXPECTED_RUNTIME_SHA = (QUERY.get("expectedRuntimeSha256") || "").toLowerCase();
 const EXPECTED_MANIFEST_SHA = (QUERY.get("expectedManifestSha256") || "").toLowerCase();
@@ -129,6 +133,10 @@ const provenance = {
   inputEvents: { pointer: 0, key: 0, pointerDown: 0, pointerMove: 0,
     pointerUp: 0, pointerCancel: 0 },
   inputDispatches: [],
+  // Production instrumentation guard state: ?allowInstrumented=1 opt-in plus
+  // bounded scan of diagnostic cov_*/indw_*/watch_* exports (scene_runtime).
+  allowInstrumented: ALLOW_INSTRUMENTED,
+  instrumentation: null,
   // Evidence below comes straight from the runtime owner's stats schema.
   // Never substitute draw/present counters for consumed guest input.
   gameThreadConsumption: { dispatches: 0, looperQueued: 0, nonemptyClears: 0,
@@ -195,6 +203,8 @@ window.__PB_STATIC = {
 function checkRuntimeHealth(stats) {
   if (!stats) return true;
   Object.assign(provenance, evaluateEvidence(stats));
+  // Bounded instrumentation scan recorded by scene_runtime (never synthesized).
+  provenance.instrumentation = stats.instrumentation ?? provenance.instrumentation ?? null;
   // Bounded samples of what actually entered runtime.dispatchPointer.
   provenance.inputDispatches = (stats.input?.dispatches || []).slice(-12).map((d) => ({
     type: d.type || d.action || null, x: d.x ?? null, y: d.y ?? null,
@@ -489,12 +499,18 @@ async function start() {
       bridgeOptions: { onPresent, width: canvas.width, height: canvas.height },
       webUrl: new URL("web/", REPO_ROOT),
       canvas, baseURL: REPO_ROOT.href, log: (m) => log(`[runtime] ${m}`),
+      // ?allowInstrumented=1 is the ONLY bypass of the instrumentation guard;
+      // passed only when explicitly requested (strict `=== "1"`).
+      ...(ALLOW_INSTRUMENTED ? { allowInstrumented: true } : {}),
     });
   } catch (err) {
+    // InstrumentedModuleError carries a bounded scan; preserve it in provenance.
+    if (err?.instrumentation) provenance.instrumentation = err.instrumentation;
     return fail("createSceneRuntime", err);
   }
   if (!runtime || typeof runtime !== "object")
     return fail("createSceneRuntime", new Error("runtime object was not returned"));
+  provenance.instrumentation = runtime.stats?.instrumentation ?? null;
   window.__PB_STATIC.runtime = runtime;
   // Live audio telemetry object owned by the runtime (state, enqueues,
   // callbacksFired, bytesFed, rms, errors, disabledReason). Nothing in it is a

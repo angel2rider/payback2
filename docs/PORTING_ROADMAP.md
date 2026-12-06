@@ -63,7 +63,7 @@ This is a dated snapshot, not a claim that the worktree has been freshly rebuilt
 Latest local artifact identities checked on 2026-12-05:
 
 - Engine `web/engine/libpayback2.so`: SHA-256 `400228b627c15ce24bd04b7fd77d391ede3b25147ac3d2df2e313ee27466b7fd`.
-- Static browser artifact `wasm_translator/scene.wasm`: SHA-256 `3ff4fc9a2c4acaaa491063e6e2d37c133eb06e6fb6088e612b7ceee90bc74d49` (22,534,565 bytes); `validate_scene_boot.mjs` passed all 15 startup checks, including 841/841 assets, 6,815 relocations, 9/9 constructors, JNI_OnLoad, Game initialization, five lifecycle calls, and a live game-thread pipe.
+- Static browser artifact `wasm_translator/scene.wasm`: SHA-256 `6543e22b250dc554b1e92fb749db88f6c1d825b123cf940e1c0c9c1a8423189f` (22,185,933 bytes), rebuilt from the pinned engine with zero coverage/indirect-watch/address-watch exports. `validate_scene_boot.mjs` passed all 15 startup checks, including 841/841 assets, 6,815 relocations, 9/9 constructors, JNI_OnLoad, Game initialization, five lifecycle calls, and a live game-thread pipe. See [scene build verification](verification/SCENE_BUILD_REPRODUCIBILITY.md).
 
 | Area | Current evidence/status | Remaining gate |
 |---|---|---|
@@ -218,9 +218,9 @@ Evidence sources: [audio/input/mobile verification record](verification/AUDIO_IN
 
 ## Next work queue
 
-1. **P6 save-write experiment:** trigger a controlled persistent state change, instrument the identified serializer and verify whether the expected path executes. Do not assume the current hypothesis is correct.
-2. **P5 browser audio:** inspect the guest mixing path after confirming save investigation boundaries; isolate why voices/data exist but PCM output is zero in-match.
-3. **P0 provenance/build reproducibility:** record the source binary hash and establish a clean-checkout build.
+1. **P0 clean-checkout reproducibility:** document and provision the required engine/assets, then prove the repaired scene builder from a fresh checkout. The local normal build and artifact guard now pass; undocumented local inputs remain the gap.
+2. **P6 save-write experiment:** trigger a controlled persistent state change, instrument the identified serializer and verify whether the expected path executes. Do not assume the current hypothesis is correct.
+3. **P5 browser audio:** inspect the guest mixing path after confirming save investigation boundaries; isolate why voices/data exist but PCM output is zero in-match.
 4. **P3 visual references:** establish approved reference captures and run the strict visual acceptance gate.
 5. **P8 real-device matrix:** schedule Android Chrome and iOS Safari/WebKit testing when physical devices are available.
 

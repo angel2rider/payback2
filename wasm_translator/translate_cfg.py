@@ -45,11 +45,17 @@ import json
 
 import translate as T
 
-_FIX_FLIP = bool(os.environ.get("PB_CFG_FIX_FLIP"))  # experimental: see AUDIO_INPUT_COMPLETION.md
+
+def _env_flag(name):
+    """Parse an opt-in flag without treating PB_CFG_*=0 as enabled."""
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+_FIX_FLIP = _env_flag("PB_CFG_FIX_FLIP")  # experimental: see AUDIO_INPUT_COMPLETION.md
 # PB_CFG_COVER=1: per-function call counters in exported wasm i64 globals (cov_<hex>).
 # Guest memory cannot hold counters - the engine rewrites every page it touches - so the
 # counters live in globals and JS reads them through the export table.
-_COVER = bool(os.environ.get("PB_CFG_COVER"))
+_COVER = _env_flag("PB_CFG_COVER")
 # Bisect knob: only instrument functions at least this many instructions long.
 # 0 = every function. Lets us separate the per-entry increment cost from
 # globals-section growth without touching anything else.
@@ -429,7 +435,7 @@ def build_cfg_body(insns, warnings, preserve_state=False, external_calls=None,
                 out += (bytes([0x23, 8]) + bytes([0x24]) + T.uLeb(gi + 3))
                 out += (bytes([0x23, 14]) + bytes([0x24]) + T.uLeb(gi + 4))
                 out += (bytes([0x23, 25]) + bytes([0x24]) + T.uLeb(gi + 5))
-            if __import__("os").environ.get("PB_CFG_PCRING"):
+            if _env_flag("PB_CFG_PCRING"):
                 # Opt-in per-instruction PC ring for probe builds only.  The
                 # single `guest_pc` global keeps just the last instruction, which
                 # cannot catch a one-shot call that happens between rAF samples;
@@ -446,7 +452,7 @@ def build_cfg_body(insns, warnings, preserve_state=False, external_calls=None,
                         bytes([0x41, 0x02, 0x74]) +
                         bytes([0x41]) + T.sLeb(0x06040000) + bytes([0x6a]) +
                         bytes([0x41]) + T.sLeb(ins.address) + bytes([0x36, 0x02, 0x00]))
-            if __import__("os").environ.get("PB_CFG_TRACE"):
+            if _env_flag("PB_CFG_TRACE"):
                 if scene_abi:
                     out += (T.i64const(ins.address) + bytes([0x24]) +
                             T.uLeb(G_GUEST_PC))  # per-instance exported global
@@ -804,6 +810,8 @@ def build_module(ranges, data, so=None, preserve_state=False,
 
     exports = []
     def add_export(name, kind, idx):
+        if kind == 3 and idx >= nglobals:
+            raise ValueError(f"export {name!r} references global {idx}, only {nglobals} exist")
         exports.append(bytes([len(name)]) + name + bytes([kind]) + T.uLeb(idx))
     for i, (addr, _) in enumerate(funcs):
         add_export(("f_" + hex(addr)[2:]).encode(), 0, func_base + i)
@@ -837,14 +845,15 @@ def build_module(ranges, data, so=None, preserve_state=False,
         add_export(b"get_fp_high_bits", 0, dispatch_index + 3)
         add_export(b"set_fp_high_bits", 0, dispatch_index + 4)
         add_export(b"guest_pc", 3, G_GUEST_PC)
-        _tb2 = G_INDWATCH_BASE + len(_INDWATCH_SLOTS)
-        add_export(b"indw_total", 3, _tb2)
-        add_export(b"indw_first", 3, _tb2 + 1)
-        add_export(b"indw_last", 3, _tb2 + 2)
-        add_export(b"indw_tmin", 3, _tb2 + 3)
-        add_export(b"indw_tmax", 3, _tb2 + 4)
-        for _a, _i2 in sorted(_INDWATCH_SLOTS.items()):
-            add_export(("indw_%x" % _a).encode(), 3, G_INDWATCH_BASE + _i2)
+        if _INDWATCH_SLOTS:
+            _tb2 = G_INDWATCH_BASE + len(_INDWATCH_SLOTS)
+            add_export(b"indw_total", 3, _tb2)
+            add_export(b"indw_first", 3, _tb2 + 1)
+            add_export(b"indw_last", 3, _tb2 + 2)
+            add_export(b"indw_tmin", 3, _tb2 + 3)
+            add_export(b"indw_tmax", 3, _tb2 + 4)
+            for _a, _i2 in sorted(_INDWATCH_SLOTS.items()):
+                add_export(("indw_%x" % _a).encode(), 3, G_INDWATCH_BASE + _i2)
         for _a, _gi in sorted(_WATCH_SLOTS.items()):
             _s0 = G_WATCH_BASE + 6 * _gi
             add_export(("watch_%x" % _a).encode(), 3, _s0)
@@ -853,6 +862,11 @@ def build_module(ranges, data, so=None, preserve_state=False,
             add_export(("watchx8_%x" % _a).encode(), 3, _s0 + 3)
             add_export(("watchx14_%x" % _a).encode(), 3, _s0 + 4)
             add_export(("watchx25_%x" % _a).encode(), 3, _s0 + 5)
+        if (_COVER or _INDWATCH_SLOTS or _WATCH_SLOTS or
+                _env_flag("PB_CFG_PCRING") or _FIX_FLIP):
+            # Export-name marker also covers diagnostics that inject or remove
+            # instructions without adding cov_/indw_/watch_* globals.
+            add_export(b"pb_instrumented", 3, G_GUEST_PC)
     export_sec = T.section(7, T.vec(exports))
 
     if warnings:

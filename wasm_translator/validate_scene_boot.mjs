@@ -122,6 +122,9 @@ try {
     wasmBytes, elfBytes, symbolMap, aliasMap, vfs,
     gl: null, strict: true, fetchImpl,
     width: 1920, height: 1080,
+    // Instrumented builds (cov_*/indw_*/watch_* diagnostic exports) are refused
+    // by default; PB_ALLOW_INSTRUMENTED=1 is the ONLY bypass (coverage tooling).
+    ...(process.env.PB_ALLOW_INSTRUMENTED === "1" ? { allowInstrumented: true } : {}),
   });
   check("seven ELF PT_LOAD segments mapped", runtime.stats.segments === 7,
     `${runtime.stats.segments} segments`);
@@ -251,6 +254,9 @@ const report = {
   assets: { manifestSha256: assetManifestSha256, declared: declaredAssets, loaded: vfs.count },
   abi: runtime?.stats.abi || null,
   mode: runtime?.stats.threadMode || null,
+  // Bounded instrumentation scan (scene_runtime); allowInstrumented provenance.
+  instrumentation: runtime?.stats.instrumentation ?? bootFailure?.instrumentation ?? null,
+  allowInstrumented: process.env.PB_ALLOW_INSTRUMENTED === "1",
   passed: checks.every(({ ok }) => ok) && !firstFailure,
   checks,
   firstFailure,

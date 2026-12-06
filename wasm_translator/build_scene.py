@@ -253,6 +253,8 @@ def main(argv=None):
 
     if not a.no_trace_pc:
         os.environ["PB_CFG_TRACE"] = "1"
+    else:
+        os.environ.pop("PB_CFG_TRACE", None)
     md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
     md.detail = True
     fdes = load_fdes(a.so)
@@ -314,6 +316,20 @@ def main(argv=None):
     aliases = plt_aliases(a.so, fdes, imports)
     warnings, stats = [], {}
     total_insns = sum(c for _, c in ranges)
+    instrumentation = {
+        "coverage": C._COVER,
+        "coverage_min": C._COVER_MIN if C._COVER else 0,
+        "indirect_watch": [hex(addr) for addr in sorted(C._INDWATCH_SLOTS)],
+        "watch": [hex(addr) for addr in sorted(C._WATCH_SLOTS)],
+        "pc_ring": C._env_flag("PB_CFG_PCRING"),
+        "fix_flip": C._FIX_FLIP,
+        "trace_pc": not a.no_trace_pc,
+    }
+    instrumentation["instrumented"] = any((
+        instrumentation["coverage"], instrumentation["indirect_watch"],
+        instrumentation["watch"], instrumentation["pc_ring"],
+        instrumentation["fix_flip"],
+    ))
     digest = None
     if not a.dry_run:
         module = C.build_module(
@@ -333,6 +349,7 @@ def main(argv=None):
         "profile": a.profile,
         "scene_abi": a.scene_abi,
         "trace_pc": not a.no_trace_pc,
+        "instrumentation": instrumentation,
         "output": os.path.basename(a.out),
         "sha256": digest,
         "elf_sha256": sha256(a.so),
