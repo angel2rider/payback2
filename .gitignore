@@ -42,3 +42,5 @@ web/live_fault*.json
 web/translated/lifecycle.wasm
 web/translated/symbol_map.json
 node_modules
+.out/
+tools/cover/*.wasm

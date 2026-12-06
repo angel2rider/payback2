@@ -1,9 +1,9 @@
 // Full profile: boot 1 plays and writes the engine's save, reload, boot 2 parses it,
 // enters a match and plays. All input is real; counters are exported wasm i64 globals.
-import { launch } from "/tmp/pbtools/launch.mjs";
-import { makeNav } from "/tmp/pbtools-c/nav.mjs";
+import { launch } from "./launch.mjs";
+import { makeNav } from "./nav.mjs";
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const OUT = process.argv[2] || "/tmp/pbtools-c/ab_out.json";
+const OUT = process.argv[2] || "tools/cover/.out/ab_out.json";
 const browser = await launch(); const page = await browser.newPage();
 await page.setViewport({ width: 1280, height: 760 });
 const dump = () => page.evaluate(() => { const th = window.__PB_STATIC.runtime.threads, agg = {};
@@ -14,7 +14,7 @@ const dump = () => page.evaluate(() => { const th = window.__PB_STATIC.runtime.t
   return { present: Object.keys(agg).length, covered: c, cov, restored: L.filter(t => t.includes("persist restored")).length,
     unresolved: window.__PB_STATIC.runtime.stats.unresolved.length, presents: window.__PB_STATIC.provenance.presents }; });
 const boot = async () => {
-  await page.goto("http://127.0.0.1:8011/web/translated/index.html", { waitUntil: "domcontentloaded" });
+  await page.goto("http://127.0.0.1:8011/web/translated/index.html?allowInstrumented=1", { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => (window.__PB_STATIC?.provenance?.presents || 0) > 25, { timeout: 240000 });
   await sleep(2500); };
 const play = async (n) => { for (let i = 0; i < n; i++) { await page.keyboard.down("KeyW"); await sleep(200);

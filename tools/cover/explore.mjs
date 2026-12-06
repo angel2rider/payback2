@@ -1,12 +1,12 @@
 // DFS content explorer: menus are byte-stable (measured), so a canvas hash is a
 // reliable "new screen" oracle. Exploration and coverage dumping share one session.
-import { launch } from "/tmp/pbtools/launch.mjs";
+import { launch } from "./launch.mjs";
 import crypto from "node:crypto";
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const MAXSTATES = +(process.env.MAXSTATES || 40), DEPTH = +(process.env.DEPTH || 3);
 const browser = await launch(); const page = await browser.newPage();
 await page.setViewport({ width: 1280, height: 760 });
-await page.goto("http://127.0.0.1:8011/web/translated/index.html", { waitUntil: "domcontentloaded" });
+await page.goto("http://127.0.0.1:8011/web/translated/index.html?allowInstrumented=1", { waitUntil: "domcontentloaded" });
 await page.waitForFunction(() => (window.__PB_STATIC?.provenance?.presents || 0) > 25, { timeout: 240000 });
 const pos = async (gx, gy) => page.evaluate(([x, y]) => { const b = document.querySelector("#gl").getBoundingClientRect();
   return [b.left + x / 1920 * b.width, b.top + y / 1080 * b.height]; }, [gx, gy]);
@@ -43,6 +43,6 @@ const cov = await page.evaluate(() => { const th = window.__PB_STATIC.runtime.th
   return { present: Object.keys(agg).length, covered: c, cov, nz: q.pcmNonzeroSamples,
     presents: window.__PB_STATIC.provenance.presents, unresolved: window.__PB_STATIC.runtime.stats.unresolved.length }; });
 console.log("E_N " + JSON.stringify({ states: seen.size, clicks: n, present: cov.present, covered: cov.covered, nz: cov.nz, presents: cov.presents, unresolved: cov.unresolved }));
-const fs = await import("node:fs"); fs.writeFileSync("/tmp/pbtools-c/hits_explore.json", JSON.stringify(cov.cov));
-fs.writeFileSync("/tmp/pbtools-c/explore_log.json", JSON.stringify(log, null, 1));
+const fs = await import("node:fs"); fs.writeFileSync("tools/cover/.out/hits_explore.json", JSON.stringify(cov.cov));
+fs.writeFileSync("tools/cover/.out/explore_log.json", JSON.stringify(log, null, 1));
 await browser.close().catch(()=>{});

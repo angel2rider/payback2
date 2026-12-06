@@ -9,7 +9,7 @@ S3  no R_AARCH64_RELATIVE function-pointer slot covering the address
 Inputs (all already in the tree):
   tools/cover/cover_map.json   function inventory (addr -> insn count)
   tools/cover/hits_baseline.json  measured execution set
-  /tmp/pbtools-c/full.pkl      (branches, refs) decoded from the .so
+  tools/cover/.out/full.pkl      (branches, refs) decoded from the .so
   web/engine/libpayback2.so    for .rela.dyn R_AARCH64_RELATIVE addends
 
 Output: a per-function table plus a tally, written to tools/cover/evidence_sweep.txt
@@ -36,7 +36,7 @@ def owner(x):
 
 
 # ---- S1: direct callers ----------------------------------------------------
-branches, refs = pickle.load(open("/tmp/pbtools-c/full.pkl", "rb"))
+branches, refs = pickle.load(open("tools/cover/.out/full.pkl", "rb"))
 callers = {}
 for src, kind, tgt in branches:
     if tgt is None:

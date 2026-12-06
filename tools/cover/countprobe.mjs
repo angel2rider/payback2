@@ -3,10 +3,10 @@
 // +0x10..+0x33 are initialised by covered code, but the COUNT at element+4 stays 0 at boot
 // and at menu. Whatever raises it is the door to 0x1db0ec (16,494 insns). So: click the
 // menu everywhere, read the count after every action, and log the FIRST action that moves it.
-import { launch } from "/tmp/pbtools/launch.mjs";
-import { makeNav } from "/tmp/pbtools-c/nav.mjs";
+import { launch } from "./launch.mjs";
+import { makeNav } from "./nav.mjs";
 import fs from "node:fs";
-const LOG = process.argv[2] || "/tmp/pbtools-c/countprobe.log";
+const LOG = process.argv[2] || "tools/cover/.out/countprobe.log";
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 fs.writeFileSync(LOG, "");
 const log = o => { const l = JSON.stringify(o); console.log(l); fs.appendFileSync(LOG, l + "\n"); };
@@ -23,7 +23,7 @@ try {
       f16: dv.getInt32(0x2462504, true), f26: dv.getInt32(0x246250e, true),
       f30: dv.getInt32(0x2462530, true) }; });
   const boot = async () => {
-    await page.goto("http://127.0.0.1:8011/web/translated/index.html", { waitUntil: "domcontentloaded" });
+    await page.goto("http://127.0.0.1:8011/web/translated/index.html?allowInstrumented=1", { waitUntil: "domcontentloaded" });
     await page.waitForFunction(() => (window.__PB_STATIC?.provenance?.presents || 0) > 25, { timeout: 240000 });
     await sleep(2500);
   };

@@ -1,9 +1,9 @@
 // One session, three reads of the list the 0x1db0ec door depends on.
-import { launch } from "/tmp/pbtools/launch.mjs";
-import { makeNav, withTimeout } from "/tmp/pbtools-c/nav.mjs";
+import { launch } from "./launch.mjs";
+import { makeNav, withTimeout } from "./nav.mjs";
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const fs = await import("node:fs");
-const log = (s) => { console.log(s); fs.appendFileSync("/tmp/pbtools-c/marker.log", s + "\n"); };
+const log = (s) => { console.log(s); fs.appendFileSync("tools/cover/.out/marker.log", s + "\n"); };
 const browser = await launch(); const page = await browser.newPage();
 const read = async (tag) => {
   try {
@@ -16,7 +16,7 @@ const read = async (tag) => {
 };
 try {
   await page.setViewport({ width: 1280, height: 760 });
-  await page.goto("http://127.0.0.1:8011/web/translated/index.html", { waitUntil: "domcontentloaded" });
+  await page.goto("http://127.0.0.1:8011/web/translated/index.html?allowInstrumented=1", { waitUntil: "domcontentloaded" });
   await withTimeout(page.waitForFunction(() => (window.__PB_STATIC?.provenance?.presents || 0) > 25, { timeout: 90000 }), 100000, "boot");
   await read("boot");
   const nav = makeNav(page, sleep);
@@ -31,7 +31,7 @@ try {
       let v = 0; try { v = Number(raw[k].value); } catch (_) {} if (!(k in agg) || v > agg[k]) agg[k] = v; } }
     const cov = {}; let c = 0; for (const k in agg) if (agg[k] > 0) { cov[k.slice(4)] = agg[k]; c++; }
     return { covered: c, cov, unresolved: window.__PB_STATIC.runtime.stats.unresolved.length }; }), 20000, "dump");
-  fs.writeFileSync("/tmp/pbtools-c/hits_marker.json", JSON.stringify(d.cov));
+  fs.writeFileSync("tools/cover/.out/hits_marker.json", JSON.stringify(d.cov));
   log("M_COV " + JSON.stringify({ covered: d.covered, unresolved: d.unresolved }));
 } catch (e) { log("M_FATAL " + (e && e.message || e)); }
 finally { await browser.close().catch(()=>{}); }

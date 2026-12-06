@@ -1,12 +1,12 @@
 // Breadth sweep: menus are byte-stable so hashing is a clean oracle (measured).
 // Every input here is a real DOM input event the engine consumes itself.
-import { launch } from "/tmp/pbtools/launch.mjs";
+import { launch } from "./launch.mjs";
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const browser = await launch(); const page = await browser.newPage();
 await page.setViewport({ width: 1280, height: 760 });
-await page.goto("http://127.0.0.1:8011/web/translated/index.html", { waitUntil: "domcontentloaded" });
+await page.goto("http://127.0.0.1:8011/web/translated/index.html?allowInstrumented=1", { waitUntil: "domcontentloaded" });
 await page.waitForFunction(() => (window.__PB_STATIC?.provenance?.presents || 0) > 25, { timeout: 240000 });
-import { makeNav } from "/tmp/pbtools-c/nav.mjs";
+import { makeNav } from "./nav.mjs";
 const { pos, click } = makeNav(page, sleep);
 const key = async (k, ms=260) => { try { await page.keyboard.down(k); await sleep(ms); await page.keyboard.up(k); } catch(_){} };
 const nav = makeNav(page, sleep);
@@ -36,5 +36,5 @@ const cov = await page.evaluate(() => { const th = window.__PB_STATIC.runtime.th
   return { present: Object.keys(agg).length, covered: c, cov, nz: q.pcmNonzeroSamples,
     presents: window.__PB_STATIC.provenance.presents, unresolved: window.__PB_STATIC.runtime.stats.unresolved.length }; });
 console.log("S_N " + JSON.stringify({ lost, present: cov.present, covered: cov.covered, nz: cov.nz, presents: cov.presents, unresolved: cov.unresolved }));
-const fs = await import("node:fs"); fs.writeFileSync(process.argv[2] || "/tmp/pbtools-c/hits_sweep.json", JSON.stringify(cov.cov));
+const fs = await import("node:fs"); fs.writeFileSync(process.argv[2] || "tools/cover/.out/hits_sweep.json", JSON.stringify(cov.cov));
 await browser.close().catch(()=>{});

@@ -1,10 +1,10 @@
 // Reusable coverage session. Phases are JSON on argv[2]; every input is real input.
-import { launch } from "/tmp/pbtools/launch.mjs";
+import { launch } from "./launch.mjs";
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const plan = JSON.parse(process.argv[2] || '{"matches":1,"seconds":60}');
 const browser = await launch(); const page = await browser.newPage();
 await page.setViewport({ width: 1280, height: 760 });
-await page.goto("http://127.0.0.1:8011/web/translated/index.html", { waitUntil: "domcontentloaded" });
+await page.goto("http://127.0.0.1:8011/web/translated/index.html?allowInstrumented=1", { waitUntil: "domcontentloaded" });
 await page.waitForFunction(() => (window.__PB_STATIC?.provenance?.presents || 0) > 25, { timeout: 240000 });
 const pos = async (gx, gy) => page.evaluate(([x, y]) => { const b = document.querySelector("#gl").getBoundingClientRect();
   return [b.left + x / 1920 * b.width, b.top + y / 1080 * b.height]; }, [gx, gy]);
@@ -36,5 +36,5 @@ const cov = await page.evaluate(() => { const th = window.__PB_STATIC.runtime.th
   const cov = {}; let n = 0; for (const k in agg) if (agg[k] > 0) { cov[k.slice(4)] = agg[k]; n++; }
   return { present: Object.keys(agg).length, covered: n, cov, unresolved: window.__PB_STATIC.runtime.stats.unresolved.length }; });
 console.log("S_N " + JSON.stringify({ present: cov.present, covered: cov.covered, unresolved: cov.unresolved }));
-const fs = await import("node:fs"); fs.writeFileSync(process.argv[3] || "/tmp/pbtools-c/hits.json", JSON.stringify(cov.cov));
+const fs = await import("node:fs"); fs.writeFileSync(process.argv[3] || "tools/cover/.out/hits.json", JSON.stringify(cov.cov));
 await browser.close().catch(()=>{});

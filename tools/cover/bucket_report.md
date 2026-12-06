@@ -149,7 +149,7 @@ has a named reason.
 
 ## D10j: the 18 unnamed ALL-CLEAR functions are IDENTIFIED. No unexplained rows remain.
 Characterised all 18 by referenced strings, callee symbols, SIMD density and address neighbourhood
-(scripts: /tmp/pbtools-c/d10j.py, d10k.py; strings resolved from the .so image).
+(scripts: tools/cover/.out/d10j.py, d10k.py; strings resolved from the .so image).
 
 TWO ARE ANDROID CLOUD/NETWORKING - string evidence, unambiguous:
     0xeb77c  615 insns   '%s/a_us.php'  '%s/a.php'  '%s/a_we.php'

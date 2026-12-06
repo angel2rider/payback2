@@ -1,8 +1,8 @@
 import pickle, sys, json, bisect
-d=pickle.load(open('/tmp/pbtools-c/full.pkl','rb'))
+d=pickle.load(open('tools/cover/.out/full.pkl','rb'))
 branches, refs = d[0], d[1]
-m=json.load(open('/tmp/pbtools-c/cover_map.json')); fns={int(a,16):n for a,n in m['functions'].items()}
-h=json.load(open(sys.argv[2] if len(sys.argv)>2 else '/tmp/pbtools-c/hits_a.json')); cov={int(a,16) for a in h}
+m=json.load(open('tools/cover/.out/cover_map.json')); fns={int(a,16):n for a,n in m['functions'].items()}
+h=json.load(open(sys.argv[2] if len(sys.argv)>2 else 'tools/cover/.out/hits_a.json')); cov={int(a,16) for a in h}
 addrs=sorted(fns)
 def owner(x):
     i=bisect.bisect_right(addrs,x)-1

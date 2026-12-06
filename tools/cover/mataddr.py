@@ -25,5 +25,5 @@ for ins in md.disasm(data, base):
         except Exception: pass
     elif mn in ('ldr','ldrb','ldrh','ldrsw','str','stp','ldp','strb','strh'):
         pass
-pickle.dump(out, open('/tmp/pbtools-c/mataddr.pkl','wb'))
+pickle.dump(out, open('tools/cover/.out/mataddr.pkl','wb'))
 print("materialisations:",len(out))

@@ -13,12 +13,12 @@ OUTSIDE guest memory, because the engine rewrites every page it touches. Probe r
 threads (tools/cover/indwatch_probe.mjs).
 
 ## Build (documented procedure, pinned artifact preserved)
-    PB_CFG_COVER=1 PB_CFG_COVER_MIN=500 PB_CFG_COVER_OUT=/tmp/pbtools-c/cover_indwatch.json \
+    PB_CFG_COVER=1 PB_CFG_COVER_MIN=500 PB_CFG_COVER_OUT=tools/cover/.out/cover_indwatch.json \
     PB_CFG_INDWATCH="<list>" python3 wasm_translator/build_scene.py
-    cp wasm_translator/scene.wasm /tmp/pbtools-c/scene_indwatch.wasm
+    cp wasm_translator/scene.wasm tools/cover/.out/scene_indwatch.wasm
     python3 wasm_translator/build_scene.py            # restore pinned
 Verified: 33 `indw_` exports present in the built wasm (section-7 parse, not assumed);
-scene.wasm cmp-identical to /tmp/pbtools/scene_pinned_backup.wasm after every swap.
+scene.wasm cmp-identical to tools/cover/.out/scene_pinned_backup.wasm after every swap.
 
 ## Second measurement WITH positive control: instrumentation proven live, targets never dispatched
     boot   presents 26  gameCount -1  indw_hit 0

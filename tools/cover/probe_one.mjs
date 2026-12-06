@@ -1,12 +1,12 @@
 // One action per session: boot, unlock input, perform argv-specified actions, dump.
-import { launch } from "/tmp/pbtools/launch.mjs";
-import { makeNav, withTimeout } from "/tmp/pbtools-c/nav.mjs";
+import { launch } from "./launch.mjs";
+import { makeNav, withTimeout } from "./nav.mjs";
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const actions = JSON.parse(process.argv[2] || "[]");
 const browser = await launch(); const page = await browser.newPage();
 try {
   await page.setViewport({ width: 1280, height: 760 });
-  await page.goto("http://127.0.0.1:8011/web/translated/index.html", { waitUntil: "domcontentloaded" });
+  await page.goto("http://127.0.0.1:8011/web/translated/index.html?allowInstrumented=1", { waitUntil: "domcontentloaded" });
   await withTimeout(page.waitForFunction(() => (window.__PB_STATIC?.provenance?.presents || 0) > 25, { timeout: 90000 }), 100000, "boot");
   await sleep(1500);
   const nav = makeNav(page, sleep);
@@ -27,7 +27,7 @@ try {
     return { covered: c, present: Object.keys(agg).length, cov,
       hot: L.filter(t => /Photon|ExitGames|Multiplay|Connect|socket|Online/i.test(t)).slice(0, 4),
       unresolved: window.__PB_STATIC.runtime.stats.unresolved.length }; }), 20000, "dump");
-  const fs = await import("node:fs"); fs.writeFileSync("/tmp/pbtools-c/hits_one.json", JSON.stringify(d.cov));
+  const fs = await import("node:fs"); fs.writeFileSync("tools/cover/.out/hits_one.json", JSON.stringify(d.cov));
   console.log("ONE " + JSON.stringify({ covered: d.covered, hot: d.hot, unresolved: d.unresolved }));
 } catch (e) { console.log("ONE_ERR " + (e && e.message || e)); }
 finally { await browser.close().catch(()=>{}); }

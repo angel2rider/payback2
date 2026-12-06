@@ -1,10 +1,10 @@
-import { launch } from "/tmp/pbtools/launch.mjs";
-import { withTimeout } from "/tmp/pbtools-c/nav.mjs";
+import { launch } from "./launch.mjs";
+import { withTimeout } from "./nav.mjs";
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const browser = await launch(); const page = await browser.newPage();
 try {
   await page.setViewport({ width: 1280, height: 760 });
-  await page.goto("http://127.0.0.1:8011/web/translated/index.html", { waitUntil: "domcontentloaded" });
+  await page.goto("http://127.0.0.1:8011/web/translated/index.html?allowInstrumented=1", { waitUntil: "domcontentloaded" });
   await withTimeout(page.waitForFunction(() => (window.__PB_STATIC?.provenance?.presents || 0) > 25, { timeout: 90000 }), 100000, "boot");
   await sleep(2000);
   const d = await withTimeout(page.evaluate(() => { const th = window.__PB_STATIC.runtime.threads, agg = {};
@@ -13,7 +13,7 @@ try {
     const cov = {}; let c = 0; for (const k in agg) if (agg[k] > 0) { cov[k.slice(4)] = agg[k]; c++; }
     return { covered: c, present: Object.keys(agg).length, cov,
       unresolved: window.__PB_STATIC.runtime.stats.unresolved.length }; }), 20000, "dump");
-  const fs = await import("node:fs"); fs.writeFileSync("/tmp/pbtools-c/hits_boot.json", JSON.stringify(d.cov));
+  const fs = await import("node:fs"); fs.writeFileSync("tools/cover/.out/hits_boot.json", JSON.stringify(d.cov));
   console.log("MIN " + JSON.stringify({ covered: d.covered, present: d.present, unresolved: d.unresolved }));
 } catch (e) { console.log("MIN_ERR " + (e && e.message || e)); }
 finally { await browser.close().catch(()=>{}); }

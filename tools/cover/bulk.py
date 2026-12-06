@@ -1,7 +1,7 @@
 import pickle, json, re, collections
-d=pickle.load(open('/tmp/pbtools-c/full.pkl','rb')); branches, refs = d[0], d[1]
-m=json.load(open('/tmp/pbtools-c/cover_map.json')); fns={int(a,16):n for a,n in m['functions'].items()}
-h=json.load(open('/tmp/pbtools-c/hits_explore.json')); cov={int(a,16) for a in h}
+d=pickle.load(open('tools/cover/.out/full.pkl','rb')); branches, refs = d[0], d[1]
+m=json.load(open('tools/cover/.out/cover_map.json')); fns={int(a,16):n for a,n in m['functions'].items()}
+h=json.load(open('tools/cover/.out/hits_explore.json')); cov={int(a,16) for a in h}
 so=open('/Users/thegt/Downloads/payback/web/engine/libpayback2.so','rb').read()
 refs_by=collections.defaultdict(list)
 for a,w,r in refs: refs_by[a>>12].append((a,w))
@@ -34,4 +34,4 @@ tot_i=m['total_instructions']; tot_f=m['total_functions']
 print("uncovered fn %d/%d  insns %d/%d" % (tot_f-len(cov),tot_f,sum(n for _,n,_ in rows),tot_i))
 for b,c in buck.most_common():
     print("  %-8s fn %5d (%4.1f%%)  insns %7d (%4.1f%% of all)" % (b,c,100*c/(tot_f-len(cov)),bucki[b],100*bucki[b]/tot_i))
-json.dump(rows, open('/tmp/pbtools-c/uncovered_buckets.json','w'))
+json.dump(rows, open('tools/cover/.out/uncovered_buckets.json','w'))

@@ -2,7 +2,7 @@
 // guest 0x1000: movz x1,#0x1040 ; br x1        guest 0x1040: ret
 // Watching 0x1040 -> expect indw_total == 1 and indw_1040 == 1.
 import fs from "node:fs";
-const wasm = fs.readFileSync("/tmp/pbtools-c/fx.wasm");
+const wasm = fs.readFileSync("tools/cover/.out/fx.wasm");
 const mem = new WebAssembly.Memory({ initial: 6144 });
 let calls = 0, yields = 0;
 const env = { host_call: (addr) => { calls++; return 7n; }, yield: () => { yields++; }, memory: mem };

@@ -29,5 +29,5 @@ for ins in md.disasm(data, base):
         except Exception: pass
     elif mn in ('bl','b','ret'):
         page.clear()
-pickle.dump(out, open('/tmp/pbtools-c/mataddr2.pkl','wb'))
+pickle.dump(out, open('tools/cover/.out/mataddr2.pkl','wb'))
 print("materialisations (rd!=rn allowed):", len(out))
