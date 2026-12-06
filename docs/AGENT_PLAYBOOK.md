@@ -157,11 +157,23 @@ watchdog created.
 
 ## 7. Debug recipes
 
-Disassemble guest code around an address:
+Disassemble guest code around an address (self-contained; no helper script needed):
 
-```bash
-python3 /tmp/pbtools/pbdisasm.py 0x1518a0 40     # if present; otherwise use capstone directly
+```python
+from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
+from elftools.elf.elffile import ELFFile
+
+elf = ELFFile(open("web/engine/libpayback2.so", "rb"))
+text = elf.get_section_by_name(".text")
+addr, count = 0x1518A0, 40
+start = addr - text["sh_addr"]
+for insn in Cs(CS_ARCH_ARM64, CS_MODE_ARM).disasm(text.data()[start:start + count * 4], addr):
+    print("%x  %-8s %s" % (insn.address, insn.mnemonic, insn.op_str))
 ```
+
+`op_str` for a branch is `'#0x...'`, and for compare-and-branch `'x0, #0x...'`. Anchor a
+branch-target regex on the trailing immediate (`#?(0x[0-9a-f]+)$`); matching a bare `0x`
+prefix silently matches nothing and then looks like "no static referrers exist".
 
 Recover function bounds — the `.symtab` is stripped but `.eh_frame` is intact:
 
