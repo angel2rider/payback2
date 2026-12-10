@@ -78,4 +78,21 @@ for (const fn of listeners.canvas.pointercancel) {
   fn({ clientX: 10, clientY: 20 });
 }
 assert.deepEqual(posted(), [{ type: "POINTER", payload: { x: 10, y: 20, type: "cancel" } }]);
+// Translated-scene WASD regression: WASD/arrows must steer via the virtual
+// D-pad contact whenever presenting, without pointer lock. Previously they
+// only steered under captureActive() (pointer lock); outside it they were
+// forwarded as raw Android keys, which the in-match driving path ignores.
+const runV2 = fs.readFileSync(path.join(webDir, "translated", "run_v2.mjs"), "utf8");
+for (const token of [
+  "desktopControls?.isKey?.(e.code)",
+  "provenance.presents > 0",
+  "if (!desktopControls.active) desktopControls.enable();",
+  "payload.pointerId === VIRTUAL_IDS.move",
+  "desktopButton.blur()",
+  'e.code === "Space"',
+]) {
+  assert.ok(runV2.includes(token), `run_v2 WASD steer wiring must contain: ${token}`);
+}
+assert.ok(!runV2.includes("if (!modified && captureActive()) {\n      if (desktopControls.isKey(e.code))"),
+  "WASD steering must not be gated on pointer-lock capture");
 console.log("[input wiring] bridge, GOT shims, event routing, real blur/cancel, resize are connected");

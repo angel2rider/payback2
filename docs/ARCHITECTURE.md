@@ -48,7 +48,7 @@ The native path uses ANGLE over Metal. The browser path exposes the required GLE
 
 ### Assets and persistence
 
-Assets are served from the checked-in extracted asset set. The engine has a boot-time save-read path, but the browser save-write serializer has not yet been observed executing in the current coverage investigation. Read compatibility and write compatibility are separate acceptance items.
+Assets are served from the checked-in extracted asset set. The engine reads `Backup.sav` / `Payback.ini` at boot (`0x1eb340`) and persists 26,744-byte saves via `0x210b58` → `0x1da718` → `0xef7ec` into `localStorage` (`pbvfs:*`). Browser settings/customisation edits flush through `onSaveInstanceStateNative` (`0x31d0d8`) on `visibilitychange` (`hidden`) and best-effort `pagehide`. Read/write round-trip is verified in desktop Chrome and Node, while immediate unload without prior tab-hide, Android byte-for-byte comparison, and native `N2.4` remain open.
 
 ### Audio
 

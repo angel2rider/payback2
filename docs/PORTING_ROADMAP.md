@@ -45,14 +45,15 @@ This is the live cross-target scoreboard. `PASS (SCOPED)` is not a release sign-
 | Feature | Native macOS | Web desktop (Chrome) | Android Chrome (hardware) | iOS Safari (hardware) |
 |---|---|---|---|---|
 | Boot and enter gameplay | PASS (SCOPED) | PASS (SCOPED) | NOT STARTED | NOT STARTED |
-| Graphics and assets | PASS (SCOPED) | PASS (SCOPED) | NOT STARTED | NOT STARTED |
+| Graphics and assets | PASS (SCOPED) | IN PROGRESS | NOT STARTED | NOT STARTED |
 | Keyboard/mouse | PASS (SCOPED) | PASS (SCOPED) | NOT STARTED | NOT STARTED |
 | Touch controls | N/A | PASS (SCOPED, emulation) | NOT STARTED | NOT STARTED |
 | Gamepad | NOT STARTED | PASS (SCOPED, synthetic) | NOT STARTED | NOT STARTED |
-| Audio | IN PROGRESS | IN PROGRESS | NOT STARTED | NOT STARTED |
-| Save read/write round trip | IN PROGRESS | IN PROGRESS | NOT STARTED | NOT STARTED |
-| Lifecycle/background recovery | IN PROGRESS | IN PROGRESS | NOT STARTED | NOT STARTED |
+| Audio | PASS (SCOPED) | IN PROGRESS | NOT STARTED | NOT STARTED |
+| Save read/write round trip | PASS (SCOPED) | PASS (SCOPED) | NOT STARTED | NOT STARTED |
+| Lifecycle/background recovery | IN PROGRESS | PASS (SCOPED, desktop Chrome headless) | NOT STARTED | NOT STARTED |
 | Performance/stability | IN PROGRESS | IN PROGRESS | NOT STARTED | NOT STARTED |
+| Multiplayer (Photon) | NOT STARTED | NOT STARTED | NOT STARTED | NOT STARTED |
 
 `N/A` means that input mode is not a required interface for that target; it is not a test pass. Update a cell only with the evidence standard in [AGENTS.md](../AGENTS.md).
 
@@ -71,17 +72,27 @@ Latest local artifact identities checked on 2026-12-05:
 | Browser static WASM boot/gameplay | `PASS (SCOPED)` — desktop Chrome can enter and play a match | Full feature parity and stability across supported browsers |
 | AArch64 translation | Strong form coverage; prior report recorded 98.66% | Recompute on current binary; validate rare forms and semantic edge cases |
 | Dynamic execution coverage | 241,824 / 675,875 instructions (35.8%) in recorded baseline | Not itself a completion gate; use to find missing feature paths |
-| Browser audio | Queue/worklet transport proven; menu and level-start sound observed | In-match music currently silent; root cause and regression test open |
-| Native audio | CoreAudio queue path and audio regression gate exist | Repeat device-mode verification on a healthy host and compare gameplay audio |
+| Browser audio | Queue/worklet transport proven; bundled `music.m4a` bridge verified (`W1.3` PASS scoped) | In-match guest PCM still silent after match entry (spawn watch: guest producer stops); in-race continuity open |
+| Native audio | `PASS (SCOPED)` — headless gate passes (`PB_HEADLESS=1`, non-silent WAV); see [N2.3 record](verification/N2_3_NATIVE_AUDIO_HEADLESS.md) | Device-mode verification on a healthy host and in-match audio correctness remain open |
 | Browser gamepad | Synthetic standard-mapping tests pass | Physical controllers, disconnect/reconnect and device variation |
 | Browser touch | Four emulated profiles pass touch route/steering checks | Real Android digitizers and iOS Safari/WebKit |
 | Browser graphics | WebGL2 scene renders; GL error guard verified | Reference-image visual parity, GPU/driver matrix, artefacts/effects edge cases |
-| Save read | Existing save can be seeded/read at boot | Real save compatibility across platforms and versions |
-| Save write | Not yet observed; serializer identified as likely write path | Trigger state change, capture write, reload and compare persisted state |
-| Android/cloud/network APIs | Several functions remain gated or service-dependent | Define supported online scope and validate live service paths where available |
+| Save read | Existing save can be seeded/read at boot; bidirectional Android/port cross-load `PASS (SCOPED)` for tested boots (see Save write/P6) | Full save compatibility across platforms, versions and physical hardware |
+| Save write | `PASS (SCOPED)` web (tab-hide round-trip) and native headless 3-boot write/reload/corrupt-recovery via `0x31d0d8`; see [N2.4 record](verification/N2_4_NATIVE_SAVE_ROUNDTRIP.md). Bidirectional Android/port cross-load `PASS (SCOPED)` for tested boots only: port loads Android save (17 volatile bytes on re-save; [forward](verification/P6_ANDROID_SAVE_COMPARISON.md)) and original Android on MuMu loads port save (menu/OPTIONS, KM/H, 29 volatile bytes, logcat clean; [reverse](verification/P6_ANDROID_REVERSE_CROSSLOAD.md)) | Clean defaults not byte-identical (260B, non-apples-to-apples profiles); Android-after mixed toggle+match state; checksum validation-vs-ignore ambiguity; menu/OPTIONS scope only; emulator not physical hardware — no full interchangeability beyond the tested boots. Native UI-edited settings mutation, window-close auto-save, and immediate-unload `pagehide` remain open |
+| Android/cloud/network APIs | `PASS (SCOPED)` scope definition — Photon/GMS/cloud-merge/AGAPI/ads/PairIP/device playlists scoped without simulation; see [feature inventory](reference/FEATURE_INVENTORY.md) (`R4.3`) | Live services remain unreachable/unclaimed; no stub is presented as a working connection |
 | Mobile performance | Emulated measurements exist; fixed 384 MiB WASM reservation | Real-device memory, thermal, battery and sustained-frame validation |
 
 Evidence sources: [audio/input/mobile verification record](verification/AUDIO_INPUT_COMPLETION.md), [coverage report](../tools/cover/bucket_report.md), [native research handoff](research/NATIVE_PORT_HANDOFF.md), and [browser research handoff](research/WEB_PORT_HANDOFF.md). Re-run the commands in [Testing](TESTING.md) before using these values as a current release baseline.
+
+## Audit findings — 2026-12-10 (evidence, not sign-off)
+
+Five headless/static audits on pinned scene.wasm 6543e22b...3189f make the open problems explicit as milestones below. No 100% sign-off is claimed; severity is the audit ranking. Records: [FPS/R4.2](verification/AUDIT_R4_2_FPS_LAG.md) · [FPS F3 telemetry fix](verification/AUDIT_R4_2_FPS_FIX_TELEMETRY.md) · [FPS after-fix](verification/AUDIT_R4_2_FPS_AFTER_FIX.md) · [graphics/W1.7](verification/AUDIT_W1_7_GRAPHICS_FIDELITY.md) · [graphics G1 DPR fix attempt](verification/AUDIT_W1_7_GRAPHICS_FIX_DPR.md) · [graphics UI scaling fix](verification/GRAPHICS_UI_SCALING_FIX.md) · [graphics UI scaling landing](verification/GRAPHICS_UI_SCALING_LANDING.md) · [physics/NPC](verification/AUDIT_PHYSICS_NPC_CLIPPING.md) · [multiplayer](verification/AUDIT_MULTIPLAYER_NETWORKING.md) · [audio/input/assets/saves](verification/AUDIT_AUDIO_INPUT_ASSETS_SAVES.md) · [Android/MuMu references](verification/ANDROID_MUMU_REFERENCES.md) · [P6 forward comparison](verification/P6_ANDROID_SAVE_COMPARISON.md) · [P6 reverse cross-load](verification/P6_ANDROID_REVERSE_CROSSLOAD.md) · [W1.7 reference plan](verification/W1_7_REFERENCE_PLAN.md) · [W1.7 explicit staging](verification/W1_7_EXPLICIT_STAGING.md). PLAN.md carries the same IDs (F1-F6, G1-G3, P1-P3, M1, A1-A3, I1-I2, S1-S2, L1-L2) with acceptance criteria.
+
+- **FPS (P8):** F1 High/in-progress match-entry VP8L stall (f_3009b0, 6.8-7.3s, ~21 presents/s); F2 Medium-High in-match gaps to 88-102ms despite 46-51/s mean; F3 High-Medium telemetry Array.shift — PASS (SCOPED) / code defect resolved in web runtime via ring buffer in `wasm_translator/scene_runtime.mjs` (tests green; see [F3 fix](verification/AUDIT_R4_2_FPS_FIX_TELEMETRY.md)); after-fix headless measurement found no measurable FPS/variance change attributable to F3 (entry ~6.8s unchanged; in-match 38.2-56.6/s brackets baseline; headless presents != displayed FPS; see [after-fix measurement](verification/AUDIT_R4_2_FPS_AFTER_FIX.md)); overall FPS F1/F2/F5/F6 remain IN PROGRESS; F4 Medium snapshot/restore ~24% entry CPU; F5 Medium-High audio-pump/rAF coupling; F6 measurement caveat (headless presents != displayed FPS; 31.9 vs ~52/s menu discrepancy unresolved).
+- **Graphics (P3):** G1 High DPR/backing-store blur — `PASS (SCOPED)` for desktop web: boot-time DPR-aware backing store landed (`web/translated/index.html` boot script: CSS × min(devicePixelRatio,2), 1920×1080 floor; `wasm_translator/scene_runtime.mjs` proportional `jniDensity = 2.625 × backingWidth/1920`), verified headless DPR1/DPR2 (menu fractions identical to DPR1 baseline, PLAY/OPTIONS clicks correct, DPR2 gameplay intro full-bleed, narrow-window floor unchanged; see [G1 landing](verification/GRAPHICS_UI_SCALING_LANDING.md) and [scaling fix](verification/GRAPHICS_UI_SCALING_FIX.md), superseding the earlier [G1 DPR fix attempt](verification/AUDIT_W1_7_GRAPHICS_FIX_DPR.md)). Limitations: CDP-emulated DPR2 headless only (no real Retina/Android panel), boot-time sizing only (no mid-session resize), secondary FBO stays logical 731x411; W1.7 BLOCKED (no approved references; staging now supports all 8 labels as explicit-supplied via `refresh_and_test.sh`, 7/8 Android candidates exist, `how_to_play` missing, user approval still required, no gate run/pass claimed; see [W1.7 reference plan](verification/W1_7_REFERENCE_PLAN.md) and [explicit staging](verification/W1_7_EXPLICIT_STAGING.md)); G2 Low-Medium stencil/MSAA; G3 HQ-variant selection hypothesis.
+- **Physics/NPC (P8):** P1 Medium dt-spike tunnelling and P2 Medium FMAXNM/FMINNM NaN both unconfirmed (not reproduced headlessly); missing collision data falsified for map 6; P3 entity table unknown.
+- **Multiplayer (P7):** M1 HIGH feature-completeness gap, documented R4.3 scope exclusion only; phased native transport -> native Photon Cloud -> browser relay.
+- **Audio/input/assets/saves (P4/P5/P6):** A1 HIGH web in-match per-voice SFX/speech unproven (engineDrive jingle != guest allocator); A2 music/SFX balance; A3 .ama speech untriggered; I1 input latency unmeasured; I2 gamepad synthetic-only; S1 Resume/Retry/Slot saves unexercised; S2 pagehide race + native window-close autosave; L1 context-loss reload-by-design (PASS (SCOPED) desktop headless only); L2 AudioContext interruption recovery.
 
 ## Milestones
 
@@ -92,8 +103,8 @@ Evidence sources: [audio/input/mobile verification record](verification/AUDIO_IN
 - [x] Identify native and static-browser execution paths.
 - [x] Record current launch and core test commands.
 - [x] Pin the current source engine artifact and its SHA-256 in this roadmap baseline.
-- [ ] Establish a clean-checkout build on a documented toolchain without relying on untracked local files.
-- [ ] Create an original-vs-port feature inventory from actual menus, settings, modes, and platform APIs.
+- [x] Establish a clean-checkout build on a documented toolchain without relying on untracked local files. (Apple Silicon macOS + Node `v26.12.1`; see [save-write & clean-checkout verification](verification/SAVE_WRITE_ROUNDTRIP.md))
+- [x] Create an original-vs-port feature inventory from actual menus, settings, modes, and platform APIs. See [feature inventory](reference/FEATURE_INVENTORY.md) (`P0`/`P7`/`R4.3`).
 
 **Exit:** a new contributor can build both current tracks from a clean checkout and reproduce the baseline without undocumented local setup.
 
@@ -104,6 +115,7 @@ Evidence sources: [audio/input/mobile verification record](verification/AUDIO_IN
 - [x] Native ARM64 engine executes on Apple Silicon.
 - [x] Static AArch64-to-WASM pipeline builds the browser scene.
 - [x] Core boot, relocation, JNI lifecycle, thread and guest-memory paths have regression checks.
+- [x] Dynamic never-executed triage complete (`W1.5` COMPLETE; D9i falsified). Remaining 25 reachable functions / 24,866 insns tracked as `W1.6`. See [coverage triage record](verification/W1_5_W1_6_COVERAGE_TRIAGE.md).
 - [ ] Recompute translation-form coverage against the pinned source binary.
 - [ ] Close remaining instruction forms and prove semantic edge cases with differential tests.
 - [ ] Audit undefined behaviour, atomics, alignment, exceptions/signals and thread scheduling under sustained gameplay.
@@ -116,8 +128,8 @@ Evidence sources: [audio/input/mobile verification record](verification/AUDIO_IN
 
 - [x] Core JNI/GameActivity and input lifecycle bridges exist.
 - [x] GLES/EGL, asset and OpenSL interfaces are represented in both host paths.
-- [ ] Build a guest API inventory from imports, JNI registrations and runtime call traces.
-- [ ] Classify each API as implemented, intentionally unsupported, service-dependent, or not yet reached.
+- [x] Build a guest API inventory from imports, JNI registrations and runtime call traces. See [feature inventory](reference/FEATURE_INVENTORY.md) §7.
+- [x] Classify each API as implemented, intentionally unsupported, service-dependent, or not yet reached (service scope; see [feature inventory](reference/FEATURE_INVENTORY.md) §7–§8).
 - [ ] Verify lifecycle pause/resume, focus loss, surface recreation, audio focus, storage permissions and back navigation.
 - [ ] Close required JNI/Android API paths used by game modes and settings.
 
@@ -125,14 +137,17 @@ Evidence sources: [audio/input/mobile verification record](verification/AUDIO_IN
 
 ### P3 — Graphics and asset fidelity
 
-**Status: PASS (SCOPED)**
+**Status: IN PROGRESS** (renders PASS (SCOPED); G1 `PASS (SCOPED)` desktop web; visual-fidelity acceptance BLOCKED/open — see W1.7, G2-G3)
 
 - [x] Browser scene and native scene render real game geometry.
 - [x] Browser asset manifest and local asset loading are operational.
 - [x] Invalid vertex-attribute indices no longer flood the GL error channel.
-- [ ] Establish approved reference captures for menus, representative gameplay, effects, vehicles, characters, maps and UI.
+- [ ] Establish approved reference captures for menus, representative gameplay, effects, vehicles, characters, maps and UI. (`W1.7` remains BLOCKED: staging supports all 8 labels as explicit-supplied via `refresh_and_test.sh`, 7/8 Android candidates exist, `how_to_play` missing, user approval still required, no gate run/pass claimed; see [reference plan](verification/W1_7_REFERENCE_PLAN.md) and [explicit staging](verification/W1_7_EXPLICIT_STAGING.md).)
 - [ ] Compare native/browser captures against the original at matched resolution and state.
 - [ ] Verify all asset formats, mipmaps, texture filtering, shader variants, framebuffer paths, blending, depth/stencil and context recovery.
+- [x] G1 (High, `PASS (SCOPED)` desktop web): DPR/backing-store blur — boot-time DPR-aware backing store landed (`web/translated/index.html` boot script: CSS × min(devicePixelRatio,2), 1920×1080 floor, 16:9 preserved; `wasm_translator/scene_runtime.mjs` proportional `jniDensity = 2.625 × backingWidth/1920` when no explicit density is given), verified headless DPR1/DPR2 (menu fractions identical to DPR1 baseline, PLAY/OPTIONS clicks correct, DPR2 gameplay intro full-bleed, narrow-window floor unchanged). Limitations: CDP-emulated DPR2 headless only (no real Retina/Android panel), boot-time sizing only (no mid-session resize), secondary FBO stays logical 731x411. See [G1 landing](verification/GRAPHICS_UI_SCALING_LANDING.md), [scaling fix](verification/GRAPHICS_UI_SCALING_FIX.md), [graphics audit](verification/AUDIT_W1_7_GRAPHICS_FIDELITY.md) and earlier [G1 DPR fix attempt](verification/AUDIT_W1_7_GRAPHICS_FIX_DPR.md).
+- [ ] G2 (Low-Medium, NOT STARTED): confirm stencil/MSAA guest use and match Android behaviour per pass.
+- [ ] G3 (NOT STARTED): falsify/confirm the HQ-variant asset-selection hypothesis.
 - [ ] Validate asset integrity and complete manifest coverage from a clean build.
 
 **Exit:** all in-scope scenes/assets render with no known material visual mismatch across supported GPU/browser targets.
@@ -147,6 +162,8 @@ Evidence sources: [audio/input/mobile verification record](verification/AUDIO_IN
 - [ ] Verify all menu, gameplay, pause, remapping and accessibility control paths.
 - [ ] Test physical gamepads, disconnect/reconnect, multiple controllers and platform-specific mappings.
 - [ ] Test real touch devices, multi-touch, rotation, resize, pointer cancellation and focus/background transitions.
+- [ ] I1 (NOT STARTED): measure end-to-end input latency on desktop web/native. See [audio/input audit](verification/AUDIT_AUDIO_INPUT_ASSETS_SAVES.md).
+- [ ] I2 (NOT STARTED): physical gamepad play incl. disconnect/reconnect — synthetic-only today.
 
 **Exit:** every supported input device can operate all in-scope menus and gameplay controls reliably on each target.
 
@@ -157,7 +174,10 @@ Evidence sources: [audio/input/mobile verification record](verification/AUDIO_IN
 - [x] Native and browser OpenSL-compatible queue interfaces.
 - [x] Browser AudioWorklet transport measured with non-zero PCM.
 - [x] Native audio verification gate exists.
-- [ ] Fix deterministic browser in-match music silence; trace why the guest mixer emits zero PCM after match entry.
+- [x] Bundled-track host bridge verified (`W1.3` PASS scoped; see [music bridge record](verification/P5_MUSIC_BRIDGE.md)).
+- [ ] A1 (HIGH, IN PROGRESS): prove web in-match per-voice guest SFX/speech audible — host engineDrive jingle != guest allocator; spawn watch shows the guest producer stops voices after match entry (single-player bundled music W1.3 remains PASS (SCOPED) only). See [spawn watch](verification/P5_SPAWN_WATCH.md) and [audio/input audit](verification/AUDIT_AUDIO_INPUT_ASSETS_SAVES.md).
+- [ ] A2 (NOT STARTED): measured music/SFX balance in menu and in-match vs reference.
+- [ ] A3 (NOT STARTED): triggered, audible .ama speech line in-match.
 - [ ] Verify menu, UI, music, effects, positional audio, pause/resume and repeated match transitions.
 - [ ] Verify output device changes, browser autoplay policy, sample-rate conversion, underruns and long sessions.
 - [ ] Re-run native device-mode checks and compare representative audio captures/metrics.
@@ -170,11 +190,15 @@ Evidence sources: [audio/input/mobile verification record](verification/AUDIO_IN
 
 - [x] Native writable data directory configured.
 - [x] Existing browser save can be seeded/read at boot.
-- [x] Coverage investigation identified the bit-packed save serializer candidate at guest address `0x1518a0` and related writer at `0x16282c`.
-- [ ] Trigger a real state change (settings/progression/upgrade) and prove the serializer executes; this is a hypothesis to measure, not a confirmed fix.
-- [ ] Capture bytes written and compare against original Android output for the same state transition.
-- [ ] Verify atomicity, corruption handling, missing/old saves, repeated writes and cross-platform read/write compatibility.
-- [ ] Add round-trip save regression tests.
+- [x] Coverage investigation identified the save serializer candidate at guest address `0x1da718` (serializer) and `0xef7ec` (writer).
+- [x] Trigger a real state change (settings/progression/upgrade) and prove the serializer executes; verified in desktop Chrome (`Speed units: < KM/H >` and `Gender: < FeMaLe >` via `0x31d0d8` → `0x210b58` → `0x1da718` → `0xef7ec`, restored on reload via `0x1eb340`). See [save-write & clean-checkout verification](verification/SAVE_WRITE_ROUNDTRIP.md).
+- [ ] Capture bytes written and compare against original Android output for the same state transition. (Scoped cross-load comparison done — see the bidirectional cross-load bullet below; byte-identical clean-default/same-transition parity is not proven: 260B differ, non-apples-to-apples profiles.)
+- [ ] Verify atomicity, corruption handling, missing/old saves, repeated writes and cross-platform read/write compatibility (corrupt-save recovery, repeated writes, and `saves:false` pass in Node; bidirectional cross-load is `PASS (SCOPED)` for the tested boots only — see below — while full cross-platform interchangeability and immediate-unload `pagehide` remain open).
+- [x] Bidirectional Android/port cross-load (`PASS (SCOPED)`, tested boots only): port loads Android save (17 volatile bytes on re-save; [forward comparison](verification/P6_ANDROID_SAVE_COMPARISON.md)) and original Android on MuMu loads port save (boots to menu/OPTIONS, KM/H shown, 29 volatile bytes on re-save, logcat clean; [reverse cross-load](verification/P6_ANDROID_REVERSE_CROSSLOAD.md)). Limitations: clean defaults not byte-identical (260B, non-apples-to-apples profiles), Android-after mixed toggle+match state, checksum validation-vs-ignore ambiguity, menu/OPTIONS scope only, emulator not physical hardware; do not claim full interchangeability beyond the tested boots.
+- [x] Add round-trip save regression tests (`node wasm_translator/test_scene_save_roundtrip.mjs` in `wasm_translator/run_all.sh`).
+- [x] Native headless save round trip via `0x31d0d8` (`N2.4` PASS scoped; UI-edited mutation and window-close auto-save remain open). See [N2.4 record](verification/N2_4_NATIVE_SAVE_ROUNDTRIP.md).
+- [ ] S1 (NOT STARTED): exercise Resume/Retry/Slot saves — each writes and reloads changed state. See [audio/input audit](verification/AUDIT_AUDIO_INPUT_ASSETS_SAVES.md).
+- [ ] S2 (IN PROGRESS): survive immediate-unload pagehide (web) and window-close autosave (native); tab-hide/saveState() remain PASS (SCOPED).
 
 **Exit:** a changed game state survives restart and can be read by the original/port without loss or corruption.
 
@@ -182,11 +206,12 @@ Evidence sources: [audio/input/mobile verification record](verification/AUDIO_IN
 
 **Status: IN PROGRESS**
 
-- [ ] Inventory every menu, mode, map, vehicle, weapon, progression path, customization, settings page and supported DLC/content route.
+- [x] Inventory every menu, mode, map, vehicle, weapon, progression path, customization, settings page and supported DLC/content route. See [feature inventory](reference/FEATURE_INVENTORY.md).
 - [ ] Verify single-player modes end-to-end and across repeated sessions.
-- [ ] Classify Photon multiplayer, TLS/crypto, cloud saves and platform integrations by service availability and scope.
+- [x] Classify Photon multiplayer, TLS/crypto, cloud saves and platform integrations by service availability and scope (`R4.3` PASS scoped; see [feature inventory](reference/FEATURE_INVENTORY.md) §7).
+- [ ] M1 (HIGH completeness, NOT STARTED): multiplayer is unimplemented — R4.3 is a scope exclusion only, not working Photon. Phased plan: (1) native transport (real DNS/socket path), (2) native Photon Cloud against a reachable app, (3) browser relay below the guest socket calls (guest has no WebSocket/TLS transport class). See [multiplayer audit](verification/AUDIT_MULTIPLAYER_NETWORKING.md).
 - [ ] Validate supported online paths against live services when accessible; never call a local stub a successful network implementation.
-- [ ] Document any irrecoverably unavailable service as an explicit scope exclusion with evidence and user-visible behaviour.
+- [x] Document any irrecoverably unavailable service as an explicit scope exclusion with evidence and user-visible behaviour (see [feature inventory](reference/FEATURE_INVENTORY.md) §7–§8).
 
 **Exit:** every in-scope game mode and platform feature works or has an explicit, accepted exclusion.
 
@@ -195,7 +220,17 @@ Evidence sources: [audio/input/mobile verification record](verification/AUDIO_IN
 **Status: IN PROGRESS**
 
 - [x] Browser emulation measurements and bounded WASM memory reservation recorded.
+- [x] Desktop web + native headless performance/memory baselines measured (`R4.2` PASS scoped; formal thresholds and mobile hardware remain open). See [R4.1/R4.2 record](verification/R4_1_R4_2_PERF_AND_DEFECTS.md).
+- [x] Hidden/frozen-tab match entry (`W1.4` PASS scoped) and desktop Chrome lifecycle recovery (`M3.5` desktop-scoped; see [lifecycle record](verification/M3_5_LIFECYCLE_RECOVERY.md)). CPU-throttled slow-device stall remains open under `R4.2`.
 - [ ] Establish performance/memory budgets for desktop and representative low-end mobile hardware.
+- [ ] F1 (High, IN PROGRESS): match-entry VP8L decode stall (f_3009b0, 6.8-7.3s, ~21 presents/s in entry) — responsive entry presents on desktop web. See [FPS audit](verification/AUDIT_R4_2_FPS_LAG.md).
+- [ ] F2 (Medium-High, IN PROGRESS): in-match frame gaps to 88-102ms despite 46-51/s mean — p95/max within documented budget.
+- [x] F3 (High-Medium, PASS (SCOPED) for the code defect): remove/avoid per-host-call telemetry Array.shift tax at ~100k calls/s — ring buffer in `wasm_translator/scene_runtime.mjs` (no per-call allocation / no `Array.shift()`, chronological `stats.calls` preserved; tests green; see [F3 fix](verification/AUDIT_R4_2_FPS_FIX_TELEMETRY.md)). After-fix headless measurement found no measurable FPS/variance change attributable to F3 (entry ~6.8s unchanged; in-match 38.2-56.6/s brackets baseline; headless presents != displayed FPS; see [after-fix measurement](verification/AUDIT_R4_2_FPS_AFTER_FIX.md)); overall FPS F1/F2/F5/F6 remain IN PROGRESS.
+- [ ] F4 (Medium, NOT STARTED): cut global snapshot/restore (~24% entry CPU) on reentrant-callback hot path.
+- [ ] F5 (Medium-High, NOT STARTED): decouple audio pump pacing from the guest-stepping rAF loop.
+- [ ] F6 (IN PROGRESS): reconcile headless presents vs displayed FPS (31.9 vs ~52/s menu discrepancy) before quoting FPS.
+- [ ] P1/P2 (Medium, NOT STARTED, unconfirmed): dt-spike tunnelling and FMAXNM/FMINNM NaN hypotheses — repro or falsify with driven long play. Missing collision data falsified for map 6; P3 entity table unknown. See [physics audit](verification/AUDIT_PHYSICS_NPC_CLIPPING.md).
+- [ ] L1: context-loss reload-by-design documented PASS (SCOPED) desktop headless only; L2 (NOT STARTED): prove AudioContext interruption recovery. See [audio/input audit](verification/AUDIT_AUDIO_INPUT_ASSETS_SAVES.md).
 - [ ] Resolve long match-load stalls and unexplained browser process/frame detachments.
 - [ ] Run long-duration sessions, repeated map/mode changes, pause/resume, background/foreground and context-loss recovery.
 - [ ] Validate Android Chrome on physical devices and iOS Safari/WebKit on physical devices.
@@ -206,7 +241,7 @@ Evidence sources: [audio/input/mobile verification record](verification/AUDIO_IN
 
 ### P9 — Release quality and 100% sign-off
 
-**Status: NOT STARTED**
+**Status: IN PROGRESS** (desktop-scoped `R4.1`–`R4.5` evidence recorded; 100% sign-off explicitly not claimed — visual gate `W1.7`, physical mobile `M3.1`–`M3.4`, 25 reachable functions `W1.6`, and byte-identical clean-default parity `P6` (bidirectional cross-load `PASS (SCOPED)` for tested boots only) remain open)
 
 - [ ] Complete the feature/target matrix with evidence links for every cell.
 - [ ] Rebuild all targets from a clean checkout and verify artifact hashes.
@@ -218,11 +253,14 @@ Evidence sources: [audio/input/mobile verification record](verification/AUDIO_IN
 
 ## Next work queue
 
-1. **P0 clean-checkout reproducibility:** document and provision the required engine/assets, then prove the repaired scene builder from a fresh checkout. The local normal build and artifact guard now pass; undocumented local inputs remain the gap.
-2. **P6 save-write experiment:** trigger a controlled persistent state change, instrument the identified serializer and verify whether the expected path executes. Do not assume the current hypothesis is correct.
-3. **P5 browser audio:** inspect the guest mixing path after confirming save investigation boundaries; isolate why voices/data exist but PCM output is zero in-match.
-4. **P3 visual references:** establish approved reference captures and run the strict visual acceptance gate.
-5. **P8 real-device matrix:** schedule Android Chrome and iOS Safari/WebKit testing when physical devices are available.
+1. **P8/F1-F6 FPS (High first):** match-entry VP8L stall, in-match gap budget, snapshot/restore CPU, audio-pump/rAF coupling, and the headless-presents measurement caveat — re-measure with [the FPS audit probe](verification/AUDIT_R4_2_FPS_LAG.md). F3 telemetry Array.shift code defect is PASS (SCOPED) (ring buffer in `wasm_translator/scene_runtime.mjs`; see [F3 fix](verification/AUDIT_R4_2_FPS_FIX_TELEMETRY.md)); overall FPS F1/F2/F5/F6 remain IN PROGRESS; after-fix headless measurement found no measurable FPS/variance change attributable to F3 (entry ~6.8s unchanged; in-match 38.2-56.6/s brackets baseline; headless presents != displayed FPS; see [after-fix measurement](verification/AUDIT_R4_2_FPS_AFTER_FIX.md)); a headless A/B is still required for any FPS claim.
+2. **P5/A1 in-match audio (HIGH):** guest-allocated per-voice SFX/speech in-match (engineDrive jingle is not proof); then A2 balance, A3 .ama speech. Bundled-music bridge `W1.3` stays PASS (SCOPED) only — see [audio/input audit](verification/AUDIT_AUDIO_INPUT_ASSETS_SAVES.md).
+3. **P3 visual references (`W1.7`, BLOCKED); G1 `PASS (SCOPED)` desktop web:** supply the missing `how_to_play` reference, get user approval for the candidate set, and run the strict gate (do not weaken it) — staging now supports all 8 labels as explicit-supplied via `refresh_and_test.sh`, 7/8 Android candidates exist, `how_to_play` missing, no gate run/pass claimed; see [W1.7 explicit staging](verification/W1_7_EXPLICIT_STAGING.md). For G1, the boot-time DPR-aware backing store has landed (proportional `jniDensity` in `wasm_translator/scene_runtime.mjs` + boot script in `web/translated/index.html`), verified headless DPR1/DPR2 (menu fractions identical, PLAY/OPTIONS clicks correct, gameplay intro full-bleed, narrow-window floor); limitations: CDP-emulated DPR2 headless only (no real Retina/Android panel), boot-time sizing only (no mid-session resize), secondary FBO stays logical 731x411 — see [G1 landing](verification/GRAPHICS_UI_SCALING_LANDING.md). W1.7 remains BLOCKED on approved references.
+4. **P1/`W1.6` reachable coverage:** drive the 25 reachable functions / 24,866 instructions classified by gate (see [coverage triage](verification/W1_5_W1_6_COVERAGE_TRIAGE.md)); `W1.5` triage is `COMPLETE`.
+5. **P6 persistence remainder:** S1 Resume/Retry/Slot saves, byte-identical clean-default parity (bidirectional cross-load is `PASS (SCOPED)` for the tested boots only: port loads Android save, 17 volatile bytes on re-save; original Android on MuMu loads port save, 29 volatile bytes, menu/OPTIONS + KM/H, logcat clean — clean defaults differ 260B/non-apples-to-apples, Android-after mixed toggle+match, checksum validation-vs-ignore ambiguous, emulator not physical hardware, no full interchangeability beyond tested boots; see [forward](verification/P6_ANDROID_SAVE_COMPARISON.md) / [reverse](verification/P6_ANDROID_REVERSE_CROSSLOAD.md)), native UI-edited settings mutation and window-close auto-save, and immediate-unload `pagehide` (native headless round trip `N2.4` is PASS (SCOPED)).
+6. **P8 physics:** P1/P2 unconfirmed tunnelling/NaN repro-or-falsify and P3 entity table (collision data for map 6 is falsified as missing) — see [physics audit](verification/AUDIT_PHYSICS_NPC_CLIPPING.md).
+7. **P7/M1 multiplayer (phased, NOT STARTED):** native transport -> native Photon Cloud -> browser relay; R4.3 remains a scope exclusion only — see [multiplayer audit](verification/AUDIT_MULTIPLAYER_NETWORKING.md).
+8. **P4/P8 remainder:** I1 input latency, I2 physical gamepad, L2 AudioContext recovery; then **P8/`M3.1`-`M3.4` real-device matrix** (physical Android Chrome / iOS Safari + formal thresholds) when devices are available (desktop lifecycle `M3.5`/L1 is desktop-scoped only; mobile remains open).
 
 ## Decision log
 

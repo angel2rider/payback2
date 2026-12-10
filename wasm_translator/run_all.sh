@@ -2,6 +2,13 @@
 # Rebuild all translated WASM modules and run their correctness checks.
 set -euo pipefail
 cd "$(dirname "$0")"
+python3 make_test_fixtures.py
+if [[ ! -f symbol_map.json ]]; then
+  python3 make_symbol_map.py
+fi
+if [[ ! -f asset_manifest.json && -d ../web/assets ]]; then
+  python3 assets_manifest.py
+fi
 python3 translate.py --address 0xe4f5c --count 6 --out demo.wasm
 node validate.mjs
 python3 translate.py --address 0xe65b8 --count 6 --out epilogue.wasm
@@ -89,3 +96,6 @@ python3 translate_cfg.py --file br_probe.bin --ranges "0:1" --out br_probe.wasm 
 python3 translate_cfg.py --file bl_probe.bin --ranges "0:1" --out bl_probe.wasm --preserve-state
 node validate_jni_full.mjs
 node validate_scene_boot.mjs
+node test_scene_save_roundtrip.mjs
+node test_music_bridge.mjs
+node test_lifecycle_recovery.mjs

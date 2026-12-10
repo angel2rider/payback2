@@ -704,7 +704,9 @@ export function createSceneLibc(options = {}) {
       const thread = threads?.getByEngine(e);
       if (!thread) throw new Error("qsort needs the calling scene thread's nested guest calls");
       const compare = async (a, b) => {
-        const result = await thread.nested(cmp, BigInt(a), BigInt(b));
+        const result = await (thread.nestedTagged
+          ? thread.nestedTagged("qsort", cmp, BigInt(a), BigInt(b))
+          : thread.nested(cmp, BigInt(a), BigInt(b)));
         return Number(BigInt.asIntN(32, result));
       };
       // Sort the original guest addresses so comparisons never need relocated

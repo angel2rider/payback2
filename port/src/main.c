@@ -671,6 +671,50 @@ extern void pb_stdio_register(void);
 uint64_t pb_call8(void *fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
                   uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7);
 
+/* SIGINT/SIGTERM auto-save (S2/N2.4). The handler only records the signal
+ * (async-signal-safe); the headless hold loop polls it, and a watcher
+ * thread asks NSApp to terminate in windowed mode so pb_window_run()
+ * returns here and the SAME 0x31d0d8 flush below runs on every graceful
+ * exit path (window close, Cmd+Q, PB_HOLD timer, signal). SIGKILL cannot
+ * be handled by design. */
+static volatile sig_atomic_t g_term_sig;
+static void pb_term_handler(int sig) { g_term_sig = sig; }
+
+static void pb_save_state_flush(void *env, uint64_t game)
+{
+    uint64_t sr = pb_call8(PB.base + 0x31D0D8,
+                           (uint64_t)(uintptr_t)env, 0, game, 0, 0, 0, 0, 0);
+    pb_log("[save] onSaveInstanceStateNative (0x31d0d8) -> %#llx\n",
+           (unsigned long long)sr);
+    usleep(1000000);   /* give the game thread time to consume APP_CMD_SAVE_STATE */
+    pb_log("[save] PB_SAVE_STATE flush window elapsed\n");
+}
+
+static void *pb_term_watch_thread(void *arg)
+{
+    (void)arg;
+    while (!g_term_sig) usleep(50000);
+    typedef void *(*pb_msg_send_fn)(void *, void *, ...);
+    typedef void *(*pb_sel_reg_fn)(const char *);
+    typedef void *(*pb_get_class_fn)(const char *);
+    pb_msg_send_fn msg = (pb_msg_send_fn)dlsym(RTLD_DEFAULT, "objc_msgSend");
+    pb_sel_reg_fn sel_reg = (pb_sel_reg_fn)dlsym(RTLD_DEFAULT, "sel_registerName");
+    pb_get_class_fn get_class = (pb_get_class_fn)dlsym(RTLD_DEFAULT, "objc_getClass");
+    if (!msg || !sel_reg || !get_class) {
+        pb_log("[save] signal %d: objc runtime unavailable; cannot stop window loop\n",
+               (int)g_term_sig);
+        return NULL;
+    }
+    void *cls = get_class("NSApplication");
+    if (cls) {
+        void *app = msg(cls, sel_reg("sharedApplication"));
+        if (app) msg(app, sel_reg("terminate:"), (void *)0);
+    }
+    pb_log("[save] signal %d: NSApplication terminate requested; window loop returning to save flush\n",
+           (int)g_term_sig);
+    return NULL;
+}
+
 /* PB_DUMP_AT=<sec>:0xADDR:len:/path[,...] : dump a guest range after <sec>
  * of runtime (the boot-time PB_DUMPM is too early for state comparisons). */
 static void *pb_dump_at_thread(void *arg)
@@ -1289,6 +1333,14 @@ int main(int argc, char **argv)
         st.sa_flags = SA_SIGINFO;
         sigaction(SIGTRAP, &st, NULL);
     }
+    {
+        struct sigaction tt = { 0 };
+        tt.sa_handler = pb_term_handler;
+        sigemptyset(&tt.sa_mask);
+        tt.sa_flags = 0;   /* no SA_RESTART: sleeps/run-loop waits wake promptly */
+        sigaction(SIGINT, &tt, NULL);
+        sigaction(SIGTERM, &tt, NULL);
+    }
 
     const char *so = argc > 1 ? argv[1] : find_so();
     if (!so) { fprintf(stderr, "usage: pbnative <libpayback2.patched.so> [engine]\n"); return 2; }
@@ -1467,11 +1519,49 @@ int main(int argc, char **argv)
             if (!headless) {
                 pb_log("[engine] entering window loop%s\n",
                        hold ? " (PB_HOLD timer armed)" : " (close the window to quit)");
+                pthread_t tw;
+                if (pthread_create(&tw, NULL, pb_term_watch_thread, NULL) == 0)
+                    pthread_detach(tw);
                 pb_window_run();
             } else {
                 int hold_s = hold ? atoi(hold) : 2;
                 pb_log("[engine] drive complete; holding %ds to watch the game thread\n", hold_s);
-                usleep((useconds_t)hold_s * 1000000);
+                {
+                    long long deadline = pb_mono_ms_now() + (long long)hold_s * 1000;
+                    while (!g_term_sig) {
+                        long long remain = deadline - pb_mono_ms_now();
+                        if (remain <= 0) break;
+                        usleep((useconds_t)(remain < 50 ? remain * 1000 : 50000));
+                    }
+                }
+                if (g_term_sig)
+                    pb_log("[save] signal %d during headless hold; flushing save before exit\n",
+                           (int)g_term_sig);
+            }
+            /* Flush pending settings/progress through the guest's own save
+             * entry on every graceful exit, mirroring the browser runtime's
+             * visibilitychange saveState() (scene_runtime.mjs):
+             * onSaveInstanceStateNative (0x31d0d8) posts APP_CMD_SAVE_STATE
+             * (0xc) to the game thread, which serializes to
+             * <PB_DATA_DIR>/files/{Payback.ini,Backup.sav} (26,744 bytes).
+             * Reached on clean headless-hold expiry, on window close /
+             * Cmd+Q / PB_HOLD timer (pb_window_run() returns after
+             * window.m's windowWillClose terminate), and on SIGINT/SIGTERM
+             * (g_term_sig; headless loop breaks, windowed watcher requests
+             * terminate). PB_SAVE_STATE=1 forces it on a plain headless
+             * expiry (the original opt-in); PB_SAVE_STATE=0 opts out of
+             * all paths. SIGKILL cannot be handled. */
+            {
+                const char *save = getenv("PB_SAVE_STATE");
+                int opt_out = save && strcmp(save, "0") == 0;
+                int want = !opt_out && game &&
+                           (g_term_sig || !headless || save);
+                if (want) pb_save_state_flush(env, game);
+                if (g_term_sig) {
+                    pb_log("[save] exiting after signal %d (saved=%d)\n",
+                           (int)g_term_sig, want);
+                    return 128 + (int)g_term_sig;
+                }
             }
         }
     }

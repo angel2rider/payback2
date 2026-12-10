@@ -1852,6 +1852,7 @@ static EGLSurface w_eglCreateWindowSurface(EGLDisplay dpy, EGLConfig cfg, void *
 {
     (void)win; (void)attr;
     int w = pb_win_w(), h = pb_win_h();
+    if (w <= 0 || h <= 0) { w = 1920; h = 1080; }   /* headless: no window to size from */
     const EGLint pb[] = { EGL_WIDTH, w, EGL_HEIGHT, h, EGL_NONE };
     EGLSurface s = r_CreatePbufferSurface ? r_CreatePbufferSurface(dpy, cfg, pb)
                                           : EGL_NO_SURFACE;
@@ -2025,10 +2026,12 @@ static const char *gl_names[] = {
 /* --------------------------------------------------------------- install */
 void pb_shim_install_egl(void)
 {
-    if (getenv("PB_HEADLESS")) {
-        pb_log("[egl] PB_HEADLESS set; keeping zero stubs\n");
-        return;
-    }
+    /* PB_HEADLESS keeps ANGLE and the GL entry points: the engine only reaches
+     * audio/OpenSL after a current GL context exists, and the surface path below
+     * is an offscreen pbuffer that needs no Cocoa window. Only the window itself
+     * is skipped (main.c), and presentation is a no-op without one. */
+    const int headless = getenv("PB_HEADLESS") != NULL;
+    if (headless) pb_log("[egl] PB_HEADLESS set; using offscreen pbuffer\n");
 
     const char *env = getenv("PB_ANGLE_DIR");
     if (env && !load_pair(env)) {

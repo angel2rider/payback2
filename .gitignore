@@ -12,6 +12,7 @@ oracle_dumps/
 web/engine/libpayback2.so
 web/assets/
 web/assets
+web/audio/music.m4a
 PAYBACK2_TEXT_CORPUS.txt
 
 # Build outputs
@@ -26,6 +27,7 @@ web/node_modules/
 wasm_translator/*.wasm
 wasm_translator/*.bin
 wasm_translator/*.json
+!wasm_translator/alias_map.json
 wasm_translator/*.bak
 
 # Local scratch, saves, diagnostics and dependencies

@@ -1,0 +1,22 @@
+{
+  "0x378700": "sprintf",
+  "0x3787c0": "pthread_mutex_lock",
+  "0x3787d0": "pthread_mutex_unlock",
+  "0x378960": "ftell",
+  "0x378970": "fseek",
+  "0x378a90": "fwrite",
+  "0x378ab0": "rename",
+  "__meta__": {
+    "source": "PairIP oracle GOT-hole table in web/wasm_engine_worker.js (oracleHoles), cross-checked against .plt stub adrp/ldr decoding and .rela.plt/.rela.dyn on ../web/engine/libpayback2.so",
+    "note": "These .got.plt slots have no dynamic relocation, so make_symbol_map.py cannot resolve them; the oracle table supplies the missing import names. Addresses are PLT call targets."
+  },
+  "0x37ade0": "pipe",
+  "0x37ad80": "__cxa_thread_atexit",
+  "0x37add0": "fcntl",
+  "0x37ae00": "strerror",
+  "0x37ae10": "write",
+  "0xec72c": "PB_AAsset_open_wrapper",
+  "0xec834": "PB_AAsset_length_wrapper",
+  "0xec8c8": "PB_AAsset_read_wrapper",
+  "0xec918": "PB_AAsset_close_wrapper"
+}

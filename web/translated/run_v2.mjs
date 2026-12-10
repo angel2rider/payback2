@@ -14,7 +14,7 @@
  */
 
 import { evaluateEvidence } from "./evidence_gates.mjs";
-import { createDesktopControls, createDesktopDispatch, createEscapeGate, ignoreRepeatedEscape, isModifiedKeyEvent } from "./desktop_controls.mjs";
+import { createDesktopControls, VIRTUAL_IDS, createEscapeGate, ignoreRepeatedEscape, isModifiedKeyEvent } from "./desktop_controls.mjs";
 import { createGamepadControls } from "./gamepad_controls.mjs";
 
 // ---------------------------------------------------------------------------
@@ -43,6 +43,45 @@ const URLS = {
 const QUERY = new URLSearchParams(location.search);
 const NO_STEP = QUERY.get("noStep") === "1";
 const STEP_BUDGET = Number(QUERY.get("stepBudget") || 250000);
+// FPS A/B tunables (defaults = current behaviour; see
+// docs/verification/FPS_ROOT_CAUSE_AB.md). ?quantum=N overrides the guest
+// slice quantum (CFG blocks per yield); ?telemetry=off|sample16 reduces the
+// host-call trace ring in scene_runtime (counters are always counted);
+// ?pumpLight=1 skips the audio telemetry refresh on not-due pump calls.
+const _quantum = Number(QUERY.get("quantum"));
+const QUANTUM = Number.isInteger(_quantum) && _quantum > 0 ? _quantum : null;
+const _telemetry = QUERY.get("telemetry");
+const CALL_TRACE_MODE = (_telemetry === "off" || _telemetry === "sample16") ? _telemetry : null;
+const PUMP_LIGHT = QUERY.get("pumpLight") === "1";
+// FPS meter + adaptive quality governor (docs/verification/FPS_GOVERNOR.md).
+// The <=2Hz meter is DEFAULT ON (status line + fixed #fpshud HUD, updated in
+// the same throttled block; see docs/verification/FPS_METER_VISIBILITY_FIX.md).
+// ?fps=0 turns it off (HUD hidden; the gap ring is then not allocated unless
+// the governor itself needs it).
+// ?resScale=N (0.4..1) fixes the boot-time backing scale (applied in
+// index.html before the GL context exists; also the governor's ceiling).
+// ?governor=0 disables the governor (default on). No safe mid-session
+// backing resize exists (onSurfaceChangedNative is boot-only; changing
+// canvas.width clears the drawing buffer under stale guest FBOs), so the
+// governor steps CSS size immediately (compositor relief only; guest render
+// cost unchanged) and stores a pending backing scale in sessionStorage that
+// the next boot applies at that safe boundary.
+const FPS_METER = QUERY.get("fps") !== "0";
+// WebGL MSAA: default OFF. The guest EGL layer requested 0 samples in the
+// audit, and true MSAA resolve at multi-thousand-pixel backings (e.g.
+// 3760x2116 on Retina) is a real per-frame GPU cost; ?aa=1 opts back in.
+const ANTIALIAS = QUERY.get("aa") === "1";
+const GOVERNOR_ON = QUERY.get("governor") !== "0";
+const _resScale = Number(QUERY.get("resScale"));
+const RES_SCALE_MANUAL = QUERY.get("resScale") != null && Number.isFinite(_resScale)
+  ? Math.min(1, Math.max(0.4, _resScale)) : null;
+const BOOT_INFO = (typeof window !== "undefined" && window.__PB_BOOT__) || {};
+const BOOT_SCALE = RES_SCALE_MANUAL ?? (Number.isFinite(BOOT_INFO.resScale) ? BOOT_INFO.resScale : 1);
+const GOV_STEPS = [1, 0.85, 0.7, 0.55];
+const gapRing = (FPS_METER || GOVERNOR_ON) ? new Float32Array(256) : null;
+let gapIdx = 0, gapCount = 0, lastPresentPerf = null;
+let govStepIdx = 0, govBadSince = null, govGoodSince = null;
+const presentHistory = []; // {t, n} at <=2Hz ticks, only when meter/governor on
 // ?audio=0 restores the pre-existing silent OpenSL path exactly: the object
 // model still counts buffers, nothing is copied out and no callback fires.
 const AUDIO_ENABLED = QUERY.get("audio") !== "0";
@@ -50,6 +89,19 @@ const AUDIO_ENABLED = QUERY.get("audio") !== "0";
 // cov_*/indw_*/watch_* exports is refused unless explicitly opted in.
 // ?allowInstrumented=1 is the ONLY bypass (off by default).
 const ALLOW_INSTRUMENTED = QUERY.get("allowInstrumented") === "1";
+// HQ texture substitution (opt-in enhancement, NOT shipped-guest fidelity:
+// the guest only ever requests base .amct names; see
+// docs/verification/GRAPHICS_HQ_TEXTURES.md). ?hqTextures=1 (alias ?hq=1)
+// forces it on, ?hqTextures=0 / ?hq=0 forces it off. With NO param it is
+// now OFF (param-only): the former DPR>=1.5 auto-on was removed after a
+// real-window report of severe lag — its headless cost measured on
+// SwiftShader (-3% presents) does not transfer to real GPUs, while its
+// startup/memory costs (4096x4096 uploads, ~+53 MB heap, doubled match
+// entry) are real everywhere. See FPS_METER_VISIBILITY_FIX.md.
+// asset_vfs.mjs is the only substitute site.
+const HQ_PARAM = QUERY.get("hqTextures") ?? QUERY.get("hq");
+const HQ_AUTO = false; // retained provenance field; auto-on removed (above)
+const HQ_TEXTURES = HQ_PARAM != null ? HQ_PARAM === "1" : false;
 const EXPECTED_SHA = (QUERY.get("expectedSha256") || "").toLowerCase();
 const EXPECTED_RUNTIME_SHA = (QUERY.get("expectedRuntimeSha256") || "").toLowerCase();
 const EXPECTED_MANIFEST_SHA = (QUERY.get("expectedManifestSha256") || "").toLowerCase();
@@ -63,6 +115,7 @@ const statusEl = document.getElementById("status");
 const stageEl = document.getElementById("stage");
 const logEl = document.getElementById("log");
 const framesEl = document.getElementById("frames");
+const hudEl = document.getElementById("fpshud"); // fixed HUD; null with a stale cached index.html
 const canvas = document.getElementById("gl");
 
 function setStatus(text, cls = "") {
@@ -126,6 +179,18 @@ const provenance = {
   aliasCount: 0,
   assetCount: 0,
   assetFailures: 0,
+  hqTexturesEnabled: HQ_TEXTURES,
+  hqTexturesAutoEligible: HQ_AUTO,
+  fpsMeterEnabled: FPS_METER,
+  governorEnabled: GOVERNOR_ON,
+  resScaleBoot: BOOT_SCALE,
+  resScaleManual: RES_SCALE_MANUAL,
+  fpsMeter: null,
+  fpsGovernor: GOVERNOR_ON ? { enabled: true, stepIndex: 0, cssScale: 1,
+    bootScale: BOOT_SCALE, pendingBackingScale: BOOT_SCALE,
+    badSince: null, goodSince: null } : { enabled: false },
+  hqTextureSubstitutions: 0,
+  hqTextureExtraBytes: 0,
   canvas: null,
   presents: 0,
   lastPresentAt: null,
@@ -146,6 +211,10 @@ const provenance = {
   loaderJoins: { spawns: 0, joins: [], gameThreadJoins: 0 },
   pointerCapture: { acquired: 0, released: 0, lost: 0, active: 0 },
   runtimeState: null,
+  // WebGL context loss is recorded, never reported as recovered: this page
+  // cannot rebuild guest GL objects (see the webglcontextlost handler).
+  webglContextLost: false,
+  webglContextRestored: false,
 };
 window.__PB_STATIC = {
   provenance,
@@ -314,11 +383,11 @@ async function start() {
       typeof globalThis.WebAssembly?.promising !== "function")
     return fail("JSPI", new Error("This browser does not support WebAssembly JavaScript Promise Integration"));
   // The GLES shim targets WebGL2 specifically; do not silently fall back.
-  const gl = canvas.getContext("webgl2", { preserveDrawingBuffer: true, alpha: false });
+  const gl = canvas.getContext("webgl2", { preserveDrawingBuffer: true, alpha: false, antialias: ANTIALIAS });
   if (!gl) return fail("webgl2", new Error("WebGL2 context unavailable (required by the GLES shim)"));
   canvas.style.touchAction = "none";
-  provenance.canvas = { width: canvas.width, height: canvas.height, webgl2: true };
-  log(`WebGL context ready (${canvas.width}x${canvas.height}, webgl2=${provenance.canvas.webgl2})`);
+  provenance.canvas = { width: canvas.width, height: canvas.height, webgl2: true, antialias: ANTIALIAS };
+  log(`WebGL context ready (${canvas.width}x${canvas.height}, webgl2=${provenance.canvas.webgl2}, antialias=${ANTIALIAS})`);
 
   // Load every artifact the engine actually needs BEFORE importing the runtime.
   // That way a missing runtime module cannot mask broken asset paths: the
@@ -388,15 +457,20 @@ async function start() {
   const vfs = await fetchAssetsFromManifest(manifest, {
     fetchFn: fetch,
     baseUrl: URLS.assetsBase,
+    hqTextures: HQ_TEXTURES,
     onError: (err, asset) => {
       provenance.assetFailures++;
       assetErrors.push(`${asset}: ${err?.message || err}`);
     },
   });
   provenance.assetCount = vfs.count;
+  provenance.hqTextureSubstitutions = (vfs.hqSubstitutions || []).length;
+  provenance.hqTextureExtraBytes = (vfs.hqSubstitutions || []).reduce(
+    (sum, s) => sum + ((s.hqSize ?? 0) - (s.baseSize ?? 0)), 0);
   provenance.assetErrors = assetErrors.slice(0, 8);
   setStage("vfs-ready");
   log(`VFS: ${vfs.count} real assets, ${provenance.assetFailures} fetch failures`);
+  if (HQ_TEXTURES) log(`HQ textures: ${provenance.hqTextureSubstitutions} base .amct paths served from _hq siblings (+${provenance.hqTextureExtraBytes} manifest bytes; guest still opens base paths)`);
   if (assetErrors.length) log(`first asset error: ${assetErrors[0]}`);
   if (vfs.count === 0)
     return fail("assets", new Error("no engine assets were loaded; refusing to boot"));
@@ -468,17 +542,108 @@ async function start() {
 
   let lastPresentUiAt = 0;
   let desktopControlsInstance = null;
+  // Governor step application: CSS canvas downscale now (compositor relief
+  // only — guest backing/GL cost unchanged, by design; see header note) plus
+  // a pending backing scale persisted for the next boot boundary, where
+  // index.html applies it before the GL context/guest surface exist.
+  function applyGovernorStep(now) {
+    const scale = GOV_STEPS[govStepIdx];
+    canvas.style.width = scale === 1 ? "" : `${scale * 100}%`;
+    canvas.style.height = "auto";
+    const pending = Math.min(1, Math.max(0.4, BOOT_SCALE * scale));
+    try { sessionStorage.setItem("pb_pendingResScale", String(pending)); } catch (_) {}
+    if (provenance.fpsGovernor) {
+      provenance.fpsGovernor.stepIndex = govStepIdx;
+      provenance.fpsGovernor.cssScale = scale;
+      provenance.fpsGovernor.pendingBackingScale = pending;
+      provenance.fpsGovernor.badSince = govBadSince;
+      provenance.fpsGovernor.goodSince = govGoodSince;
+    }
+    log(`fps governor: step ${govStepIdx} cssScale=${scale} pendingBackingScale=${pending} (backing applies next boot; guest render cost unchanged by CSS step)`);
+  }
   function onPresent(info) {
+    // After context loss guest threads may still swap on the dead context;
+    // those are not presentations and must not overwrite the reload status.
+    if (provenance.webglContextLost) return;
     desktopControlsInstance?.onPresent?.(performance.now());
     provenance.presents++;
     const now = performance.now();
     provenance.lastPresentAt = now;
+    if (gapRing) {
+      if (lastPresentPerf != null) {
+        gapRing[gapIdx % 256] = now - lastPresentPerf;
+        gapIdx++;
+        if (gapCount < 256) gapCount++;
+      }
+      lastPresentPerf = now;
+    }
     if (info && typeof info === "object") provenance.lastPresentInfo = info;
     // Presentation is real guest work, but repainting the DOM at 50 fps adds
     // noise and cost. Counters stay exact; UI text is throttled.
     if (now - lastPresentUiAt >= 500) {
       lastPresentUiAt = now;
-      if (framesEl) framesEl.textContent = `presents: ${provenance.presents}`;
+      let meterText = `presents: ${provenance.presents}`;
+      if (gapRing && gapCount >= 8) {
+        const gaps = Array.from(gapRing.subarray(0, gapCount)).sort((a, b) => a - b);
+        const gapP95 = gaps[Math.min(gaps.length - 1, Math.floor(0.95 * gaps.length))];
+        const gapMax = gaps[gaps.length - 1];
+        presentHistory.push({ t: now, n: provenance.presents });
+        while (presentHistory.length > 1 && now - presentHistory[0].t > 1000)
+          presentHistory.shift();
+        const oldest = presentHistory[0];
+        const perSec = oldest && now > oldest.t
+          ? (provenance.presents - oldest.n) * 1000 / (now - oldest.t) : 0;
+        if (FPS_METER) {
+          provenance.fpsMeter = {
+            presentsPerSec: Math.round(perSec * 10) / 10,
+            gapP95Ms: Math.round(gapP95 * 10) / 10,
+            gapMaxMs: Math.round(gapMax * 10) / 10,
+            backing: `${canvas.width}x${canvas.height}`,
+            cssScale: GOV_STEPS[govStepIdx],
+            hq: HQ_TEXTURES,
+            quantum: QUANTUM ?? 4096,
+            governorStep: GOVERNOR_ON ? govStepIdx : null,
+          };
+          meterText += ` | ${provenance.fpsMeter.presentsPerSec}/s gap95 ${provenance.fpsMeter.gapP95Ms}ms max ${provenance.fpsMeter.gapMaxMs}ms ${canvas.width}x${canvas.height} HQ${HQ_TEXTURES ? "on" : "off"} q${QUANTUM ?? 4096} gov${GOVERNOR_ON ? GOV_STEPS[govStepIdx] : "off"}`;
+          // Fixed HUD (default on, same <=2Hz throttle): #frames sits below
+          // the canvas and is routinely off-screen, so mirror the meter here.
+          if (hudEl) {
+            hudEl.hidden = false;
+            hudEl.textContent =
+              `FPS ${provenance.fpsMeter.presentsPerSec}/s gap95 ${provenance.fpsMeter.gapP95Ms}ms max ${provenance.fpsMeter.gapMaxMs}ms` + String.fromCharCode(10) +
+              `${canvas.width}x${canvas.height} HQ${HQ_TEXTURES ? "on" : "off"} gov${GOVERNOR_ON ? GOV_STEPS[govStepIdx] : "off"} presents ${provenance.presents}`;
+          }
+        }
+        if (GOVERNOR_ON && provenance.fpsGovernor) {
+          // Hysteresis: step down only after >=2s sustained p95 > 25ms;
+          // step up only after >=5s sustained p95 < 14ms, never above the
+          // boot/manual scale (step index 0). 14-25ms is a dead zone.
+          if (gapP95 > 25) {
+            govGoodSince = null;
+            if (govBadSince == null) govBadSince = now;
+            if (now - govBadSince >= 2000 && govStepIdx < GOV_STEPS.length - 1) {
+              govStepIdx++;
+              govBadSince = null;
+              applyGovernorStep(now);
+            }
+          } else if (gapP95 < 14) {
+            govBadSince = null;
+            if (govGoodSince == null) govGoodSince = now;
+            if (now - govGoodSince >= 5000 && govStepIdx > 0) {
+              govStepIdx--;
+              govGoodSince = null;
+              applyGovernorStep(now);
+            }
+          } else { govBadSince = null; govGoodSince = null; }
+          provenance.fpsGovernor.badSince = govBadSince;
+          provenance.fpsGovernor.goodSince = govGoodSince;
+          if (presentHistory.length > 8) presentHistory.splice(0, presentHistory.length - 8);
+        }
+      } else if (gapRing) {
+        presentHistory.push({ t: now, n: provenance.presents });
+        if (presentHistory.length > 8) presentHistory.splice(0, presentHistory.length - 8);
+      }
+      if (framesEl) framesEl.textContent = meterText;
       setStage(`presented:${provenance.presents}`);
       if (provenance.bootStatus === "BOOT OK" && !statusEl.textContent.startsWith("SCENE PRESENTING"))
         setStatus("SCENE PRESENTING — forwards pointer/key to the engine", "ok");
@@ -502,6 +667,9 @@ async function start() {
       // ?allowInstrumented=1 is the ONLY bypass of the instrumentation guard;
       // passed only when explicitly requested (strict `=== "1"`).
       ...(ALLOW_INSTRUMENTED ? { allowInstrumented: true } : {}),
+      ...(QUANTUM ? { quantum: QUANTUM } : {}),
+      ...(CALL_TRACE_MODE ? { callTraceMode: CALL_TRACE_MODE } : {}),
+      ...(PUMP_LIGHT ? { audioTelemetryLight: true } : {}),
     });
   } catch (err) {
     // InstrumentedModuleError carries a bounded scan; preserve it in provenance.
@@ -654,6 +822,7 @@ async function start() {
     const payload = pointerEvent(e);
     if (payload.type === "down") {
       if (payload.pointerType === "mouse" && payload.button !== 0) return;
+      try { canvas.focus({ preventScroll: true }); } catch (_) { /* window keys still land */ }
       activePointers.set(payload.pointerId,
         { x: payload.x, y: payload.y, pointerType: payload.pointerType });
       try {
@@ -715,13 +884,27 @@ async function start() {
       // movement, then forward the key normally (never as captured WASD).
       desktopControls?.releaseKeys?.(e.timeStamp, 'modifier');
     }
-    if (!modified && captureActive()) {
-      if (desktopControls.isKey(e.code)) {
-        e.preventDefault();
-        if (e.repeat) return;
-        desktopControls[e.type === "keydown" ? "keyDown" : "keyUp"](e.code, e.timeStamp);
-        return;
+    // WASD/arrows steer via the virtual D-pad contact whenever the scene is
+    // presenting, regardless of pointer lock or which element (body, button,
+    // canvas) holds focus: this listener is window-level, so keys reach here
+    // anyway, and forwarding them raw as Android keys does not move the
+    // in-game D-pad. Pointer lock remains required only for mouse aim/fire.
+    // Real text inputs (none in the game UI) keep their keys untouched.
+    const target = e.target;
+    const inTextInput = !!target && (target.tagName === "INPUT" ||
+      target.tagName === "TEXTAREA" || target.tagName === "SELECT" ||
+      target.isContentEditable);
+    if (!modified && !inTextInput && desktopControls?.isKey?.(e.code) &&
+        provenance.presents > 0 && !stopped && !runtime.stats?.disposed) {
+      e.preventDefault();
+      if (e.repeat) return; // held contact stays down until keyup/blur cleanup
+      if (e.type === "keydown") {
+        if (!desktopControls.active) desktopControls.enable();
+        desktopControls.keyDown(e.code, e.timeStamp);
+      } else {
+        desktopControls.keyUp(e.code, e.timeStamp);
       }
+      return;
     }
     if (e.code === "Escape") {
       if (e.type === "keydown") {
@@ -738,6 +921,8 @@ async function start() {
         return;
       }
     }
+    if (e.code === "Space" && !inTextInput && provenance.presents > 0)
+      e.preventDefault(); // stop page scroll / focused-button activation
     if (typeof runtime.dispatchKey !== "function") return;
     setStage(`input:key:${keyEvent(e).action}`);
     provenance.inputEvents.key++;
@@ -784,16 +969,131 @@ async function start() {
       cancelActivePointers("hidden");
       escapeGate.clear();
       cleanupDesktop("hidden");
+      // Bundled music must not keep playing in a background tab.  The bridge
+      // remembers whether it was playing (and where), without rewinding.
+      try { runtime?.music?.pauseForBackground?.(); }
+      catch (err) { log(`music pause (hidden) failed: ${err?.message || err}`); }
+      if (!stopped && typeof runtime?.saveState === "function") {
+        runtime.saveState().catch((err) => log(`saveState (hidden) failed: ${err?.message || err}`));
+      }
+    } else if (!stopped) {
+      // Visible again.  Resume the Web Audio sink first (it may have been
+      // suspended while hidden; only if a gesture ever unlocked it), then
+      // restore music only if it was playing before the hide -- the bridge
+      // no-ops for stopped/idle music and never starts it here.  Visibility
+      // is not a user gesture, so a blocked play() still waits for one.
+      if (audioGestureDone && typeof runtime?.resumeAudio === "function") {
+        Promise.resolve(runtime.resumeAudio()).catch((err) =>
+          log(`audio resume (visible) failed: ${err?.message || err}`));
+      }
+      try {
+        const resumed = runtime?.music?.resumeFromBackground?.();
+        if (resumed?.resumed) log("music resumed (visible)");
+      } catch (err) { log(`music resume (visible) failed: ${err?.message || err}`); }
     }
   });
+  // WebGL context loss (GPU reset / resource pressure): the browser may fire
+  // "restored", but every guest shader/program/buffer/texture created before
+  // the loss is invalid and this page does not re-initialise the guest, so
+  // rendering cannot honestly recover in place.  Fail cleanly instead of
+  // stepping a broken scene or claiming recovery: stop stepping, release
+  // input/capture, pause music, best-effort save, and tell the user to reload.
+  canvas.addEventListener("webglcontextlost", (e) => {
+    e.preventDefault(); // lets the browser fire "restored"; not a recovery
+    provenance.webglContextLost = true;
+    stopped = true;
+    setStatus("WEBGL CONTEXT LOST — reload the page to recover", "bad");
+    setStage("failed: webgl-context-lost");
+    log("WebGL context lost: guest GL state is invalid and is NOT rebuilt " +
+      "by this page; reload required to recover");
+    cancelActivePointers("webgl-context-lost");
+    escapeGate.clear();
+    cleanupDesktop("webgl-context-lost");
+    try { runtime?.music?.pauseForBackground?.(); }
+    catch (err) { log(`music pause (webgl-context-lost) failed: ${err?.message || err}`); }
+    if (typeof runtime?.saveState === "function") {
+      runtime.saveState().catch((err) => log(`saveState (webgl-context-lost) failed: ${err?.message || err}`));
+    }
+  });
+  canvas.addEventListener("webglcontextrestored", () => {
+    provenance.webglContextRestored = true;
+    // Honest no-op: the restored context has none of the guest's objects.
+    // Do not resume stepping, input or music as if nothing happened.
+    log("WebGL context restored by browser, but guest GL objects were NOT " +
+      "rebuilt and the guest was not re-initialised; reload required to recover");
+    setStage("failed: webgl-context-lost");
+  });
+  // Immediate-unload save race (S2): saveState() cannot complete inside an
+  // unload handler. It awaits JSPI microtasks plus a MessageChannel
+  // macrotask that wakes the guest game thread (the serializer's
+  // synchronous localStorage write happens only after that resume;
+  // measured saveState() latency here is ~5-20 ms while the page stays
+  // alive). A real reload/close tears the JS context down before that
+  // macrotask normally runs -- headless probe evidence: pbvfs absent in
+  // the next document after a pagehide/beforeunload-triggered save,
+  // present only when the handler was given event-loop turns. So:
+  // (1) kick off best-effort on beforeunload/pagehide (occasionally wins
+  // when navigation prep grants turns), and (2) debounce-save while
+  // visible after input activity settles, so guest state is usually
+  // already persisted before any unload arrives. Changes made inside
+  // the debounce window before an immediate unload remain losable --
+  // that limitation is asserted, not hidden, by
+  // wasm_translator/test_pagehide_save.mjs.
+  const IDLE_SAVE_MS = 1500;
+  let idleSaveTimer = null;
+  function kickUnloadSave() {
+    if (!stopped && typeof runtime?.saveState === "function") {
+      runtime.saveState().catch(() => {});
+    }
+  }
+  function scheduleIdleSave() {
+    if (document.hidden) return; // visibilitychange(hidden) already saves
+    if (idleSaveTimer) clearTimeout(idleSaveTimer);
+    idleSaveTimer = setTimeout(() => {
+      idleSaveTimer = null;
+      if (!document.hidden) kickUnloadSave();
+    }, IDLE_SAVE_MS);
+  }
+  window.addEventListener("pointerup", scheduleIdleSave);
+  window.addEventListener("keydown", scheduleIdleSave);
+  window.addEventListener("beforeunload", kickUnloadSave);
+  window.addEventListener("pagehide", kickUnloadSave);
   canvas.tabIndex = 0;
   log("pointer capture + down/move/up/cancel + key listeners wired (touch-action:none)");
 
-  // Explicit desktop opt-in; the default pointer/key route stays unchanged.
+  // Explicit desktop opt-in for mouse aim/fire (pointer lock); the WASD steer
+  // contact is additionally allowed without lock (see forwardKey). Aim/fire
+  // virtual contacts still require captureActive(); releases always pass so a
+  // contact can never stick down when capture ends.
+  function desktopDispatch(payload) {
+    if (!runtime || typeof runtime.dispatchPointer !== "function") return false;
+    if (stopped || runtime.stats?.disposed) return false;
+    const release = payload.type === "up" || payload.type === "cancel";
+    const isSteer = payload.pointerId === VIRTUAL_IDS.move;
+    if (!release && !isSteer && !captureActive()) return false;
+    // desktop_controls.mjs emits contacts in fixed 1920x1080 reference
+    // coordinates, but the guest input bridge is sized to the ACTUAL canvas
+    // backing (canvas.width/height). At any other backing (Retina
+    // 3760x2116, ?resScale=0.55 -> 1280x720, governor pending scale on next
+    // boot) unscaled D-pad/aim/fire points land on the wrong guest pixels
+    // and WASD steering misses the stick. Rescale to backing pixels at this
+    // single dispatch seam (covers WASD and gamepad contacts alike).
+    const scaled = (canvas.width !== 1920 || canvas.height !== 1080) &&
+        Number.isFinite(payload.x) && Number.isFinite(payload.y)
+      ? { ...payload,
+          x: Math.round(payload.x * canvas.width / 1920),
+          y: Math.round(payload.y * canvas.height / 1080) }
+      : payload;
+    try {
+      runtime.dispatchPointer(scaled);
+      return true;
+    } catch (err) {
+      log(`desktop dispatchPointer error: ${err && err.message ? err.message : err}`);
+      return false;
+    }
+  }
   desktopControlsInstance = desktopControls = createDesktopControls({
-    dispatch: createDesktopDispatch({
-      runtime, canInject: captureActive, isStopped: () => stopped, log,
-    }),
+    dispatch: desktopDispatch,
   });
   const desktopButton = document.getElementById("desktop-controls");
   function syncDesktopButton() {
@@ -834,7 +1134,8 @@ async function start() {
       let request;
       try {
         // Pointer lock does not move keyboard focus. Leave the toolbar button
-        // so Enter cannot toggle capture while the game is receiving keys.
+        // so Enter/Space cannot toggle capture while the game receives keys.
+        try { desktopButton.blur(); } catch (_) { /* focus move below still applies */ }
         canvas.focus({ preventScroll: true });
         request = canvas.requestPointerLock();
       }
@@ -940,6 +1241,9 @@ async function start() {
       // buffer duration (23.2 ms for 4096 bytes at 44.1 kHz/16-bit/stereo), so
       // calling it every frame does not mean pumping every frame.  It is a
       // hard-guarded shell: it never throws and disables itself on a fault.
+      // NOTE: a timer-decoupled pump was tried and reverted in the FPS
+      // optimization pass (see docs/verification/FPS_OPTIMIZATION_IMPLEMENTATION.md):
+      // firing mid-step changed guest-thread interleaving with no measured gain.
       if (typeof runtime.pumpAudio === "function") {
         try { runtime.pumpAudio(); } catch (err) { log(`pumpAudio error: ${err.message || err}`); }
       }

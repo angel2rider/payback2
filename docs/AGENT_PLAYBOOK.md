@@ -39,9 +39,9 @@ tools/cover/         dynamic coverage measurement harness + evidence reports
 
 ## 2. Prerequisites
 
-- Python 3 with `capstone` and `pyelftools` (translator and analysis).
-- Node with WebAssembly JSPI support (the translated scene uses JSPI for guest threads).
-- Apple Silicon + Xcode toolchain for the native track.
+- Python 3 with `capstone` and `pyelftools` (`pip install -r requirements.txt`).
+- Node with WebAssembly JSPI support (the translated scene uses JSPI for guest threads) and `cd web && npm ci`.
+- Apple Silicon + Xcode toolchain for the native track (`make -C port pbnative`).
 - Google Chrome for browser probes.
 
 ```bash
@@ -49,12 +49,15 @@ python3 -c "import capstone, elftools; print(capstone.__version__)"
 node -e "console.log(process.version)"
 ```
 
-## 3. Engine binary
+## 3. Engine binary and assets
 
-`web/engine/libpayback2.so` is **gitignored** (proprietary). A fresh clone cannot run
-anything until it is placed there. Obtain it from the original APK's
-`lib/arm64-v8a/libpayback2.so`. The analysed build is Payback 2 v2.106.16
-(versionCode 178); its SHA-256 begins `400228b627c15ce2`.
+`web/engine/libpayback2.so` and `web/assets/` are **gitignored** (proprietary). A fresh
+clone cannot run until both are placed from the original APK (`lib/arm64-v8a/libpayback2.so`
+and `assets/`). The analysed build is Payback 2 v2.106.16 (versionCode 178); its SHA-256
+begins `400228b627c15ce2`. `wasm_translator/symbol_map.json`, `wasm_translator/asset_manifest.json`,
+and synthetic `.bin` test fixtures (`wasm_translator/make_test_fixtures.py`) are regenerated
+automatically by `build_scene.py`, `validate_scene_boot.mjs`, and `run_all.sh`; `wasm_translator/alias_map.json`
+is tracked.
 
 Every measurement in this repo is tied to an artifact hash. If your hash differs, old
 results do not transfer — re-baseline or say so explicitly.

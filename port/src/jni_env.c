@@ -515,6 +515,29 @@ static uint64_t j_prim(void *e, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             }
             pb_jni_note(m->cls, m->name, m->sig, (uint64_t)v);
             return (uint64_t)v;
+        } else if (!strcmp(m->name, "GMS_isSignedIn") ||
+                   !strcmp(m->name, "ANDROID_isOnline") ||
+                   !strcmp(m->name, "ANDROID_isChatAllowed")) {
+            /* Multiplayer gates (AUDIT_MULTIPLAYER_NETWORKING.md N-5).
+             * Default is the honest signed-out/offline answer (0), as on
+             * device with no account: the guest dead-ends at sign-in text
+             * and never reaches Photon. PB_NET_TEST=1 is an explicit,
+             * labelled transport-test lever only: it flips these to 1 so
+             * a loopback/live Photon attempt can be driven headlessly.
+             * It is NOT a Google sign-in (no token, no Play Games identity
+             * exists) and must never be presented as one; Photon auth under
+             * it is anonymous/synthetic. Default behaviour is unchanged. */
+            int v = 0;
+            if (getenv("PB_NET_TEST")) {
+                v = 1;
+                static int logged;
+                if (!logged) {
+                    logged = 1;
+                    pb_log("[jni][PB_NET_TEST] %s -> 1 (SYNTHETIC transport-test gate, not a real Google sign-in)\n", m->name);
+                }
+            }
+            pb_jni_note(m->cls, m->name, m->sig, (uint64_t)v);
+            return (uint64_t)v;
         } else if (!strcmp(m->name, "GMS_getLastInviteVariant")) {
             /* Java: `int i = mLastAcceptedInviteVariant; ... return i;` with
              * the field initialised to -1.  The engine polls this every

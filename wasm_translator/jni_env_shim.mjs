@@ -422,7 +422,7 @@ export { K_FREE, K_CLASS, K_OBJ, K_ID, K_STR, K_DBB, K_ARR };
 
 /** Native-shaped JNI handlers.  Each takes an array of unsigned X0..X7 values. */
 export function createJniShims({ handles, memory, engine, version = 0x10006,
-  refs: suppliedRefs, onUnknown, config = {}, alloc, free } = {}) {
+  refs: suppliedRefs, onUnknown, config = {}, alloc, free, music } = {}) {
   const L = handles?.layout || LAYOUT;
   const dv = memory instanceof DataView
     ? memory
@@ -434,6 +434,24 @@ export function createJniShims({ handles, memory, engine, version = 0x10006,
   const define = (addr, name, fn) => handlers.set(BigInt(addr), { name, fn });
   const u64 = (v) => BigInt.asUintN(64, BigInt(v || 0));
   const str = (ptr) => cString(dv, ptr);
+
+  // Android MediaStore playlist surface.  The browser port has no device music
+  // library; by default nothing is exposed and the guest keeps only its two
+  // synthetic list entries (stop / all device songs).  config.hostPlaylists =
+  // [{ name, id }] exposes real entries so the guest can list and select them,
+  // and config.readPermissionProcessed mirrors the Java permission gate.
+  const hostPlaylists = Array.isArray(config.hostPlaylists)
+    ? config.hostPlaylists.map((p, i) => ({
+      name: String(p?.name ?? `Playlist ${i + 1}`),
+      id: BigInt(p?.id ?? i + 1),
+    }))
+    : [];
+  const readPermissionProcessed = config.readPermissionProcessed ??
+    hostPlaylists.length > 0;
+  // Java ANDROID_getPlaylistsUpdated() clears its flag when read: exactly one
+  // rebuild of the guest playlist list is requested, then it stays false.
+  let playlistsUpdatedPending = hostPlaylists.length > 0 &&
+    config.playlistsUpdated !== false;
 
   // Classes are stable: FindClass(className) always returns the same object.
   define(L.fakeJniBase + SLOT.FindClass * 8, "JNIEnv::FindClass", (a) => {
@@ -504,6 +522,11 @@ export function createJniShims({ handles, memory, engine, version = 0x10006,
     // Every boolean method in window.log (GMS_isSignedIn, ANDROID_isChatAllowed,
     // HW_GetAndResetCoinsAwarded, ...) returns 0 via j_prim's default.
     if (nm === "ANDROID_isOnline") return BigInt(config.online ? 1 : 0);
+    // The OPTIONS Music row zeroes settings+0x1c0 after every adjust when this
+    // reports denied (0x1c33ac -> 0x1c378c in the engine).  The port's host
+    // playlist needs no Android media permission, so mirror the host playlist
+    // gate instead of returning j_prim's default 0.
+    if (nm === "HW_IsPlaylistPermissionGranted") return BigInt(readPermissionProcessed ? 1 : 0);
     return 0n;
   };
   const objectMethod = (a) => {
@@ -528,6 +551,39 @@ export function createJniShims({ handles, memory, engine, version = 0x10006,
     }
     return 0n;
   };
+  // The activity's music surface: the engine fetches these jmethodIDs with
+  // GetMethodID and invokes them through a void Call* slot (measured
+  // img+0xe6a9c loads env vtable[0x1f0] = slot 62 = CallVoidMethodV).
+  // CallVoidMethodV forwards an AAPCS64 va_list:
+  //   { __stack, __gr_top, __vr_top, __gr_offs, __vr_offs }
+  // A primitive int is the next general-purpose argument:
+  //   __gr_offs < 0 ? *(int *)(__gr_top + __gr_offs) : *(int *)__stack
+  // The host music bridge owns playback; unhandled void methods stay inert.
+  const readInt32 = (addr) => {
+    if (!Number.isSafeInteger(addr) || addr < 0 || addr + 4 > dv.byteLength) return 0;
+    return dv.getInt32(addr, true);
+  };
+  const vaListInt = (vaPtr) => {
+    const p = Number(BigInt.asUintN(64, BigInt(vaPtr || 0)));
+    if (!p || p + 32 > dv.byteLength) return 0;
+    const stack = Number(dv.getBigUint64(p, true));
+    const grTop = Number(dv.getBigUint64(p + 8, true));
+    const grOffs = dv.getInt32(p + 24, true);
+    return readInt32(grOffs < 0 ? grTop + grOffs : stack);
+  };
+  const dispatchMusic = (a, trackOf) => {
+    const nm = refs.nameOf(a[2]);
+    if (nm === "ANDROID_startMusic") music?.startMusic?.(trackOf());
+    else if (nm === "ANDROID_stopMusic") music?.stopMusic?.();
+    return 0n;
+  };
+  define(L.fakeJniBase + SLOT.CallVoidMethod * 8, "JNIEnv::CallVoidMethod",
+    (a) => dispatchMusic(a, () => Number(BigInt.asIntN(32, a[3] || 0n))));
+  define(L.fakeJniBase + SLOT.CallVoidMethodV * 8, "JNIEnv::CallVoidMethodV",
+    (a) => dispatchMusic(a, () => vaListInt(a[3])));
+  define(L.fakeJniBase + SLOT.CallVoidMethodA * 8, "JNIEnv::CallVoidMethodA",
+    (a) => dispatchMusic(a,
+      () => readInt32(Number(BigInt.asUintN(64, BigInt(a[3] || 0))))));
   for (const [name, fn] of [
     ["CallObjectMethod", objectMethod], ["CallObjectMethodV", objectMethod],
     ["CallObjectMethodA", objectMethod], ["CallNonvirtualObjectMethod", objectMethod],
@@ -547,6 +603,39 @@ export function createJniShims({ handles, memory, engine, version = 0x10006,
     if (!n.startsWith("Call") || handlers.has(BigInt(L.fakeJniBase + SLOT[n] * 8))) continue;
     define(L.fakeJniBase + SLOT[n] * 8, "JNIEnv::" + n, () => 0n);
   }
+
+  // Playlist getters the guest calls while rebuilding its list (0xe8e78):
+  // ANDROID_getPlaylistName(I), ANDROID_getNumPlaylists(), ANDROID_getPlaylistId(I)
+  // plus the two boolean gates.  The int index is the first vararg, so the V
+  // handlers reuse the va_list reader above.  Defined after the generic Call*
+  // table so these specialised handlers win.
+  define(L.fakeJniBase + SLOT.CallObjectMethodV * 8, "JNIEnv::CallObjectMethodV", (a) => {
+    if (refs.nameOf(a[2]) === "ANDROID_getPlaylistName") {
+      const p = hostPlaylists[vaListInt(a[3])];
+      return u64(refs.newString(p ? p.name : ""));
+    }
+    return objectMethod(a);
+  });
+  define(L.fakeJniBase + SLOT.CallIntMethodV * 8, "JNIEnv::CallIntMethodV", (a) => {
+    if (refs.nameOf(a[2]) === "ANDROID_getNumPlaylists") return BigInt(hostPlaylists.length);
+    return intMethod(a);
+  });
+  define(L.fakeJniBase + SLOT.CallBooleanMethodV * 8, "JNIEnv::CallBooleanMethodV", (a) => {
+    const nm = refs.nameOf(a[2]);
+    if (nm === "ANDROID_getReadPermissionProcessed") return readPermissionProcessed ? 1n : 0n;
+    if (nm === "ANDROID_getPlaylistsUpdated") {
+      const updated = playlistsUpdatedPending;
+      playlistsUpdatedPending = false; // the Java getter clears the flag
+      return updated ? 1n : 0n;
+    }
+    return boolMethod(a);
+  });
+  define(L.fakeJniBase + SLOT.CallLongMethodV * 8, "JNIEnv::CallLongMethodV", (a) => {
+    if (refs.nameOf(a[2]) === "ANDROID_getPlaylistId") {
+      return hostPlaylists[vaListInt(a[3])]?.id ?? 0n;
+    }
+    return 0n;
+  });
 
   // Configuration fields: the native harness returns 0 for unnamed IDs.  Named
   // fields use the same values as port/src/jni_env.c (420 dpi phone, portrait).

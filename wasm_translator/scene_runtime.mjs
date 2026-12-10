@@ -26,6 +26,7 @@ import { buildFakeJniEnv, createJniShims, K_OBJ,
   JNI_FLOAT_RETURN_SLOTS, JNI_DOUBLE_RETURN_SLOTS } from "./jni_env_shim.mjs";
 import { createPlatformShims } from "./platform_shims.mjs";
 import { loadAndRelocate, readElfBindings } from "./elf_loader.mjs";
+import { createMusicBridge } from "./music_bridge.mjs";
 
 /** Guest-address layout.  All values are outside the ELF image (0..0x24da9f0)
  *  and outside the stack (0x0f000000..0x10000000). */
@@ -280,6 +281,12 @@ export function audioFaultPolicy(error, consecutiveErrors = 1) {
  * @param {boolean} [opts.allowInstrumented] allow diagnostic cov_/indw_/watch_*
  *   exports; `=== true` is the ONLY bypass of the production instrumentation
  *   guard.  Bounded details are recorded in stats.instrumentation regardless.
+ * @param {string} [opts.musicSrc] served URL of the bundled music track
+ *   (default `audio/music.m4a` under opts.webUrl)
+ * @param {Function} [opts.audioFactory] injected HTMLAudioElement factory for
+ *   the music bridge (tests); browser default is `new Audio(src)`
+ * @param {boolean} [opts.musicPlaylists=true] expose the bundled track as one
+ *   Android-style MediaStore playlist so the guest music options can select it
  */
 export async function createSceneRuntime(opts = {}) {
   if (!opts.wasmBytes || !opts.elfBytes) {
@@ -287,6 +294,16 @@ export async function createSceneRuntime(opts = {}) {
   }
   let L = { ...SCENE_LAYOUT, ...(opts.layout || {}) };
   const strict = !!opts.strict;
+  // FPS A/B tunables (see docs/verification/FPS_ROOT_CAUSE_AB.md). Quantum
+  // defaults to the measured baseline (4096 CFG blocks/yield). callTraceMode
+  // "on" (default) records every host call into the ring + per-thread
+  // lastHost + bootCalls + uniqueNames exactly as before; "off" skips all
+  // recording (callCount/exportCallIndex counters still advance); "sample16"
+  // records every 16th call (boot-stage calls always recorded). Diagnostic
+  // only via run_v2 ?telemetry= unless a caller passes opts explicitly.
+  const callTraceMode = (opts.callTraceMode === "off" || opts.callTraceMode === "sample16")
+    ? opts.callTraceMode : "on";
+  const audioTelemetryLight = opts.audioTelemetryLight === true;
   const internalCalls = { ...DEFAULT_INTERNAL_CALLS, ...(opts.internalCalls || {}) };
   const stats = {
     stages: [], calls: [], bootCalls: [], callCount: 0, uniqueNames: new Set(), logs: [],
@@ -309,6 +326,7 @@ export async function createSceneRuntime(opts = {}) {
     // Bounded instrumentation scan (see scanInstrumentation); null until the
     // module is compiled.  Clean modules record an empty, instrumented:false scan.
     instrumentation: null,
+    quantum: opts.quantum ?? 4096, callTraceMode, audioTelemetryLight,
   };
   // Native SYS_gettid is never 0, and must stay distinct from pthread handles.
   const threadTids = new Map();
@@ -326,6 +344,68 @@ export async function createSceneRuntime(opts = {}) {
 
   const MAX_SAMPLES = 256;
   const MAX_CALLS = 8192;
+  // Host-call trace ring (audit R4.2 finding F3/H3): a true ring buffer with
+  // preallocated, reused slots instead of a per-call object allocation plus
+  // an O(MAX_CALLS) Array.shift() on every call once full. stats.calls is a
+  // read-only chronological view over the ring (oldest -> newest), so all
+  // existing readers (slice(-N) tails, filter/map, for-of, length, numeric
+  // indexing, JSON) keep exactly their previous observable semantics; only
+  // the storage and the hot-path cost change. Diagnostic reads materialise
+  // a snapshot array on demand -- recordCall never does.
+  const callRing = new Array(MAX_CALLS);
+  for (let i = 0; i < MAX_CALLS; i++) {
+    callRing[i] = { addr: 0, name: null, pc: null, stage: null, caller: null,
+      threadTag: null, callIndex: 0 };
+  }
+  let callRingHead = 0; // next slot to write; oldest live slot once full
+  let callRingLen = 0;
+  const callAt = (i) => callRing[(callRingLen < MAX_CALLS ? i : callRingHead + i) % MAX_CALLS];
+  const callSnapshot = () => {
+    const out = new Array(callRingLen);
+    for (let i = 0; i < callRingLen; i++) out[i] = callAt(i);
+    return out;
+  };
+  const isCallIndex = (prop) => typeof prop === "string" && prop !== "" &&
+    String(Number(prop)) === prop && Number.isInteger(Number(prop)) && Number(prop) >= 0;
+  stats.calls = new Proxy([], {
+    get(target, prop) {
+      if (prop === "length") return callRingLen;
+      if (prop === Symbol.iterator) {
+        return function* () { for (let i = 0; i < callRingLen; i++) yield callAt(i); };
+      }
+      if (isCallIndex(prop)) {
+        const i = Number(prop);
+        return i < callRingLen ? callAt(i) : undefined;
+      }
+      const value = target[prop];
+      if (typeof value === "function" && prop !== "constructor") {
+        // Read methods (slice/map/filter/at/...) delegate to a chronological
+        // snapshot, so they return plain arrays with the old ordering.
+        return (...args) => callSnapshot()[prop](...args);
+      }
+      return value;
+    },
+    has(target, prop) {
+      if (prop === "length") return true;
+      if (isCallIndex(prop)) return Number(prop) < callRingLen;
+      return Reflect.has(target, prop);
+    },
+    ownKeys() {
+      const keys = ["length"];
+      for (let i = 0; i < callRingLen; i++) keys.push(String(i));
+      return keys;
+    },
+    getOwnPropertyDescriptor(target, prop) {
+      if (prop === "length") {
+        return { value: callRingLen, writable: true, enumerable: false, configurable: false };
+      }
+      if (isCallIndex(prop) && Number(prop) < callRingLen) {
+        return { value: callAt(Number(prop)), writable: true, enumerable: true, configurable: true };
+      }
+      return Reflect.getOwnPropertyDescriptor(target, prop);
+    },
+    set() { return false; },
+  });
   const BOOT_STAGES = new Set(["ctors", "jni_onload", "anchors", "initialize", "lifecycle"]);
   const pushSample = (array, value, counterPath) => {
     const parts = counterPath.split(".");
@@ -352,30 +432,77 @@ export async function createSceneRuntime(opts = {}) {
     if (stats.stages[stats.stages.length - 1] !== name) stats.stages.push(name);
   };
   let activeTag = null;
+  // Direct thread-record lookup (audit H3 follow-up): recordCall runs at
+  // ~100k calls/s in-match, so the per-call stats.threads.find scan is
+  // replaced by a Map keyed by thread id plus a last-current-thread cache.
+  // noteThread() populates the Map with the same record objects that live in
+  // stats.threads, so entry/status mutations stay visible through both.
+  const threadRecById = new Map();
+  let cachedThreadId = null;
+  let cachedThreadRec = null;
+  const recForCurrentThread = () => {
+    if (!currentThread) return null;
+    const id = String(currentThread.id);
+    if (id === cachedThreadId && cachedThreadRec) return cachedThreadRec;
+    let rec = threadRecById.get(id);
+    if (!rec) {
+      rec = stats.threads.find((t) => t.id === id) || null;
+      if (rec) threadRecById.set(id, rec);
+    }
+    if (rec) { cachedThreadId = id; cachedThreadRec = rec; }
+    return rec;
+  };
   const threadTagOf = () => {
     // The actual thread identity wins: a callMain/activeTag may still be
     // suspended while a child instance dispatches a host call.
     if (currentThread) {
-      const rec = stats.threads.find((t) => t.id === String(currentThread.id));
+      const rec = recForCurrentThread();
       return rec?.entry || `thread:${currentThread.id}`;
     }
     return activeTag || currentExport || null;
   };
   const recordCall = (addr, name, pc, engine) => {
     stats.callCount++;
-    const thread = currentThread && stats.threads.find(({ id }) => id === String(currentThread.id));
-    const call = { addr: Number(addr), name, pc, stage, caller: currentExport,
-      threadTag: thread ? thread.entry || `thread:${thread.id}` : threadTagOf(),
-      callIndex: ++exportCallIndex };
-    if (stats.calls.length >= MAX_CALLS) stats.calls.shift();
-    stats.calls.push(call);
+    const callIndex = ++exportCallIndex;
+    // Telemetry ceiling experiment (FPS_ROOT_CAUSE_AB): "off" records
+    // nothing (counters above still advance); "sample16" records every
+    // 16th call plus every boot-stage call. Default "on" is unchanged.
+    if (callTraceMode === "off") return;
+    if (callTraceMode === "sample16" && callIndex % 16 !== 0 && !BOOT_STAGES.has(stage)) return;
+    const thread = recForCurrentThread();
+    // Reuse the ring slot in place: no per-call allocation, no shift/memmove.
+    // A slot object is overwritten once the ring wraps (MAX_CALLS calls
+    // later), so retained references are only valid within the live window;
+    // bootCalls (below) and thread.lastHost take their own copies.
+    const call = callRing[callRingHead];
+    call.addr = Number(addr);
+    call.name = name;
+    call.pc = pc;
+    call.stage = stage;
+    call.caller = currentExport;
+    call.threadTag = thread ? thread.entry || `thread:${thread.id}` : threadTagOf();
+    call.callIndex = callIndex;
+    callRingHead++;
+    if (callRingHead >= MAX_CALLS) callRingHead = 0;
+    if (callRingLen < MAX_CALLS) callRingLen++;
     // Keep the last call even when a busy thread fills the shared trace while
-    // this thread is suspended inside a host import.
-    if (thread) thread.lastHost = { ...call,
-      lr: "0x" + u64(engine.reg_read_i64(30)).toString(16),
-      x0: "0x" + u64(engine.reg_read_i64(0)).toString(16) };
+    // this thread is suspended inside a host import. The per-thread object
+    // is allocated once and mutated in place (bounded allocation).
+    if (thread) {
+      const lastHost = thread.lastHost || (thread.lastHost = {});
+      lastHost.addr = call.addr;
+      lastHost.name = call.name;
+      lastHost.pc = call.pc;
+      lastHost.stage = call.stage;
+      lastHost.caller = call.caller;
+      lastHost.threadTag = call.threadTag;
+      lastHost.callIndex = call.callIndex;
+      lastHost.lr = "0x" + u64(engine.reg_read_i64(30)).toString(16);
+      lastHost.x0 = "0x" + u64(engine.reg_read_i64(0)).toString(16);
+    }
     // Preserve boot-order evidence even after a long render fills the tail.
-    if (BOOT_STAGES.has(stage) && stats.bootCalls.length < 2048) stats.bootCalls.push(call);
+    // A copy is pushed because the ring slot will be reused and mutated.
+    if (BOOT_STAGES.has(stage) && stats.bootCalls.length < 2048) stats.bootCalls.push({ ...call });
     if (name) stats.uniqueNames.add(name);
   };
   const pcHex = (view) => {
@@ -431,6 +558,7 @@ export async function createSceneRuntime(opts = {}) {
     const id = String(t.id);
     let rec = stats.threads.find((x) => x.id === id);
     if (!rec) { rec = { id, phases: [] }; stats.threads.push(rec); }
+    threadRecById.set(id, rec);
     // Phase names stay plain: validate_scene_boot.mjs matches them with
     // phases.includes("spawn"/"exit"), and suffixing a timestamp onto the string
     // silently hid the game thread from the gate, which then reported a lifecycle
@@ -713,6 +841,7 @@ export async function createSceneRuntime(opts = {}) {
     !/[?&]saves=0(&|$)/.test(String(globalThis.location?.search || ""));
   const saveStore = (() => {
     if (!savesEnabled) return null;
+    if (opts.persist) return opts.persist;
     const PREFIX = "pbvfs:", INDEX = PREFIX + "__paths";
     const b64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]); return btoa(s); };
     const unb64 = (t) => { const s = atob(t); const u8 = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i); return u8; };
@@ -773,12 +902,43 @@ export async function createSceneRuntime(opts = {}) {
     stats.libcMode = "legacy-bump";
   }
 
+  // ---- music: the activity's MediaPlayer surface (ANDROID_startMusic) ----
+  // Declared here because both the music bridge and the OpenSL sink honour it.
+  const audioEnabled = opts.audio !== false;
+  // The engine invokes ANDROID_startMusic(int)/ANDROID_stopMusic() through JNI
+  // CallVoidMethod.  Only the bundled res/raw/music.m4a is served by this port;
+  // device-library tracks are unsupported and reported.  The bridge is inert in
+  // Node (no Audio), and a blocked autoplay retries on the next user gesture.
+  const musicSrc = opts.musicSrc || (opts.webUrl
+    ? new URL("audio/music.m4a", opts.webUrl).href
+    : "web/audio/music.m4a");
+  const music = createMusicBridge({
+    src: musicSrc,
+    enabled: audioEnabled,
+    audioFactory: opts.audioFactory,
+    gestureTarget: typeof window !== "undefined" ? window : null,
+    onWarn: (message) => stats.warnings.push(`music: ${message}`),
+  });
+  // The port ships exactly one Android-style playlist so the guest's music
+  // options row can select the bundled track through real input.  Opt out with
+  // opts.musicPlaylists === false (the guest then keeps its two synthetic
+  // entries).  Default: enabled.
+  const musicPlaylists = opts.musicPlaylists !== false;
+
   // ---- JNI: canonical 233-slot table, native-style objects/strings ---------
   const handles = buildFakeJniEnv(dv, { layout: L,
     className: "net/apex_designs/payback2/PaybackActivity" });
   const jniUnknown = [];
-  const jni = createJniShims({ handles, memory: dv, refs: undefined,
-    config: { ...(opts.jniConfig || {}), strict: strict || !!opts.jniConfig?.strict },
+  const jni = createJniShims({ handles, memory: dv, refs: undefined, music,
+    config: {
+      ...(musicPlaylists ? {
+        hostPlaylists: [{ name: "Payback music", id: 1 }],
+        readPermissionProcessed: true,
+      } : {}),
+      ...(opts.jniConfig?.density === undefined ? { density: 2.625 * ((opts.width ?? 1920) / 1920) } : {}),
+      ...(opts.jniConfig || {}),
+      strict: strict || !!opts.jniConfig?.strict,
+    },
     onUnknown: (u) => {
       jniUnknown.push(u);
       const entry = { ...u, stage, pc: pcOf(), caller: currentExport,
@@ -1395,7 +1555,6 @@ export async function createSceneRuntime(opts = {}) {
   // The sink module is imported here (not at file scope) so the Node validator
   // and the legacy ABI never pay for it; importing it creates no AudioContext.
   let audioModule = null;
-  const audioEnabled = opts.audio !== false;
   if (audioEnabled) {
     try { audioModule = await import("./scene_audio.mjs"); }
     catch (e) { stats.warnings.push(`scene_audio.mjs unavailable: ${e.message}`); }
@@ -1541,6 +1700,7 @@ export async function createSceneRuntime(opts = {}) {
     audioTelemetry.sink = sinkT;
     audioTelemetry.thread = audio.thread;
     audioTelemetry.worker = audio.worker ? String(audio.worker.id ?? "?") : null;
+    audioTelemetry.music = music.telemetry();
     return audioTelemetry;
   }
 
@@ -1591,7 +1751,11 @@ export async function createSceneRuntime(opts = {}) {
    *  guest fault can never stop presentation or input. */
   function pumpAudio() {
     const status = (pumped, reason) => {
-      refreshAudioTelemetry();
+      // audioTelemetryLight (?pumpLight=1): not-due calls skip the refresh
+      // (opensl.queueState() x2 + sink/music telemetry per rAF). Pumped
+      // calls always refresh; refreshAudio()/run_v2 getAudio() refresh on
+      // demand, so probe-facing telemetry stays fresh.
+      if (!(audioTelemetryLight && !pumped)) refreshAudioTelemetry();
       return { pumped, reason, audio: audioTelemetry };
     };
     if (!audioEnabled) return status(false, "disabled by ?audio=0");
@@ -1680,6 +1844,8 @@ export async function createSceneRuntime(opts = {}) {
   /** Create/resume the AudioContext.  The page calls this from the first
    *  pointerdown/keydown; without a gesture the ring still records PCM. */
   function resumeAudio() {
+    // A real user gesture also unlocks the music element (autoplay policy).
+    music.gesture();
     if (!audioEnabled) return Promise.resolve(false);
     const sink = audio.sink || ensureAudioSink(opensl?.queueState?.()?.format);
     if (!sink) return Promise.resolve(false);
@@ -1716,7 +1882,7 @@ export async function createSceneRuntime(opts = {}) {
 
   // ---- export/ctor bookkeeping -------------------------------------------
   const neededExports = ["f_eceac", "f_31c908", "f_31d0a8", "f_31d0c0",
-    "f_31d1dc", "f_31d1fc", "f_31d264"];
+    "f_31d0d8", "f_31d1dc", "f_31d1fc", "f_31d264"];
   for (const name of neededExports) {
     if (typeof ex[name] !== "function") stats.missingExports.push(name);
   }
@@ -1796,7 +1962,7 @@ export async function createSceneRuntime(opts = {}) {
     dv.setBigUint64(0x3b2130, BigInt(L.amHolder), true);
     stats.anchors = Object.fromEntries([0x3b2110, 0x3b2118, 0x3b2120, 0x3b2130, 0x3b2208]
       .map((a) => ["0x" + a.toString(16), "0x" + dv.getBigUint64(a, true).toString(16)]));
-    stats.jniDensity = opts.jniConfig?.density ?? 2.625;
+    stats.jniDensity = opts.jniConfig?.density ?? 2.625 * ((opts.width ?? 1920) / 1920);
 
     setStage("initialize");
     if (typeof ex.f_31c908 !== "function") {
@@ -1968,8 +2134,31 @@ export async function createSceneRuntime(opts = {}) {
     return stats.inputEvents;
   }
 
+  let saveInFlight = null;
+  async function saveState() {
+    if (!booted || !stats.game || stats.disposed) return null;
+    if (typeof ex.f_31d0d8 !== "function") return null;
+    if (saveInFlight) return saveInFlight;
+    const pending = (async () => {
+      try {
+        const value = await callLifecycle("f_31d0d8",
+          BigInt(L.env), 0n, stats.game, 0n, 0n, 0n, 0n, 0n);
+        stats.saveStates = (stats.saveStates || 0) + 1;
+        return value;
+      } catch (e) {
+        if (stats.disposed || e?.name === "SceneThreadsDisposedError") return null;
+        throw e;
+      } finally {
+        if (saveInFlight === pending) saveInFlight = null;
+      }
+    })();
+    saveInFlight = pending;
+    return pending;
+  }
+
   function dispose() {
     try { vfs.closeAll?.(); } catch (e) { stats.warnings.push(`VFS closeAll: ${e.message}`); }
+    try { music.dispose(); } catch { /* best effort teardown */ }
     try { audio.sink?.close?.(); } catch { /* best effort teardown */ }
     try { if (audio.worker) threads?.releaseWorker?.(audio.worker); } catch { /* already gone */ }
     audio.worker = null;
@@ -1980,12 +2169,14 @@ export async function createSceneRuntime(opts = {}) {
 
   return {
     instance, engineInstance, exports: ex, memory, adapter, jni, platform,
-    vfs, bridges, stats, layout: L, boot, step, dispatchPointer, dispatchKey, dispose,
+    vfs, bridges, stats, layout: L, boot, step, saveState, dispatchPointer, dispatchKey, dispose,
     threads, opensl,
     // Audio: the pump fires the guest buffer-queue callback (guarded), the
     // telemetry object is the live, JSON-safe view a probe reads.
     pumpAudio, resumeAudio, refreshAudio: () => refreshAudioTelemetry(),
     audio: audioTelemetry,
+    // Android music surface: startMusic/stopMusic/gesture/telemetry.
+    music,
     /** Earliest recorded divergence, not merely the first array entry: a
      *  late generic ctor error must never hide an earlier unresolved guest
      *  call or condition wait. */

@@ -18,6 +18,9 @@ python3 wasm_translator/test_scene_build_modes.py
 node --test wasm_translator/test_scene_instrumentation.mjs
 node wasm_translator/validate_scene_compile.mjs
 node wasm_translator/validate_scene_boot.mjs
+node wasm_translator/test_scene_save_roundtrip.mjs
+node wasm_translator/test_music_bridge.mjs
+node wasm_translator/test_lifecycle_recovery.mjs
 ```
 
 Requires Python dependencies used by the translator (including Capstone and pyelftools) and a Node version supporting the JSPI path. The boot validator checks translated startup and lifecycle; it does not prove full gameplay or feature parity.
@@ -47,9 +50,11 @@ The mobile harness is browser/device emulation. It does not establish Android ha
 ```bash
 bash port/tests/verify_gl_errors.sh
 bash port/tests/verify_native_audio.sh
+PB_HEADLESS=1 port/tests/verify_native_save.sh
+PB_HEADLESS=1 PB_NATIVE_HOLD=8 port/tests/verify_native_audio.sh
 ```
 
-These build/run the native track and verify the specific GL/audio contracts named by each script. Launch the actual native game with `./play_native.sh` for manual gameplay acceptance.
+These build/run the native track and verify the specific GL/audio/save contracts named by each script (the `PB_HEADLESS=1` forms run without opening a window; see `docs/verification/N2_4_NATIVE_SAVE_ROUNDTRIP.md` and `docs/verification/N2_3_NATIVE_AUDIO_HEADLESS.md`). Launch the actual native game with `./play_native.sh` for manual gameplay acceptance.
 
 ## Visual acceptance
 

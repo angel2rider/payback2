@@ -7,7 +7,7 @@ An ongoing compatibility port of *Payback 2: The Battle Sandbox* from its origin
 - **Native macOS:** the ARM64 engine boots and is playable through the ANGLE/Metal graphics path. Launch with `./play_native.sh` on Apple Silicon.
 - **Browser:** the ahead-of-time translated WebAssembly build boots and is playable in desktop Chrome using WebGL2. The static launcher is `web/translated/`.
 - **Automated baseline:** `cd web && npm test` runs syntax, unit, and loader tests. The latest recorded baseline is 195 passing assertions/checks; rerun it before relying on that number.
-- **Known important gaps:** browser in-match music is silent; real Android hardware and iOS Safari/WebKit have not been validated; match entry can stall presentation under throttling; the engine save-write path has not yet been observed. See [the porting roadmap](docs/PORTING_ROADMAP.md) for the authoritative goal and remaining gates.
+- **Known important gaps:** browser in-match music is silent; real Android hardware and iOS Safari/WebKit have not been validated; match entry can stall presentation under throttling; native save round trip (`N2.4`) and Android-vs-port save-byte comparison remain open (browser settings/customisation saves flush on `visibilitychange` via `onSaveInstanceStateNative`). See [the porting roadmap](docs/PORTING_ROADMAP.md) for the authoritative goal and remaining gates.
 
 Status is evidence-based, not a percentage guess. A feature is complete only when its acceptance criteria and repeatable verification are recorded.
 

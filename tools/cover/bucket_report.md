@@ -315,3 +315,42 @@ at minimum 0x1518a0 + 0x16282c = 3,821 insns (0.57%), plus any packing helpers t
 HONESTY NOTE: this is a hypothesis derived from code shape plus the global-reference map, not yet a
 measurement. I am recording it as such, and D9i measures it. If the bit writer does not fire on a
 state change, the hypothesis is wrong and I will say so.
+
+## D9i: measured - the bit-packer hypothesis is FALSIFIED. The save serializer is 0x1da718, not 0x1518a0.
+Measured 2026-12-10 in Node with an instrumented scratch module (pinned scene.wasm verified
+byte-identical before and after; see docs/verification/W1_5_W1_6_COVERAGE_TRIAGE.md). Counters are
+the exported cov_* i64 globals, max-reduced across threads, same harness as tools/cover/session.mjs.
+
+RESULT (positive controls fire in the same run, so the zeros are evidence, not a dead harness):
+  boot -> presents>=5:              covered=273; 0x1518a0=0, 0x16282c=0
+  saveState() x1 (ret 0, writes 26,744-byte Payback.ini + Backup.sav):
+                                    covered=283; 0x31d0d8 0->1, 0x1575b8 0->1, 0x210b58 1->2,
+                                    0x1da718 2->3; 0x1518a0=0, 0x16282c=0
+  PLAY->Campaign->Crook->One Man Army entry via runtime.dispatchPointer
+  (engine marker mem16[0x3a7000]=15 > 10, presents=166):
+                                    covered=700; covered callers ALL fired - 0x1b2284=11,
+                                    0x163d9c=12, 0x157aa8=12, 0x173c60=12, 0x1c4a84=11,
+                                    0x16a9d8=12, 0x1806a0=12, 0x1484f0=11 - yet every HOT
+                                    callee stayed 0, including 0x1518a0 and 0x16282c
+  saveState() x2 in-match:          covered=701; controls increment again; HOT still all 0
+
+CONCLUSION: the D9h trigger hypothesis is wrong as stated. Causing the engine to persist state
+does NOT fire the bit writers, and the 26,744-byte save is produced without them (real chain:
+0x31d0d8 -> 0x1575b8 -> 0x210b58 -> 0x1da718 -> 0xef7ec, W1.2). This independently reproduces the
+Chrome watched-probe result already recorded in SAVE_WRITE_ROUNDTRIP.md (watch_1518a0=0,
+watch_16282c=0 through OPTIONS/CUSTOMISE persists). 0x1518a0/0x16282c are reclassified from
+"save serializer, trigger pending" to leaf bit-writers gated on an unidentified record/screen
+path inside their (covered, firing) callers - the same deeper-block shape as the other HOT rows.
+Expected yield of D9i as originally scored (3,821 insns from a save trigger) is RETIRED.
+
+COUNT CORRECTION (same recomputation): HOT minus the cloud function is 25 fn / 24,866 insns, not
+24. The instruction total was right; the function count in D9g/PLAN W1.6 ("24 functions") is off
+by one (26 HOT - 1 cloud = 25). Recomputed from cover_map.json + full.pkl + hits_baseline.json:
+HOT = 26 fn / 41,360 insns exactly as reported; the 25 remainder rows are enumerated with
+per-function classification in W1_5_W1_6_COVERAGE_TRIAGE.md (loader-registration 9/10,070,
+crunch-format variants 4/2,753, bit-writers 4/5,243, deeper-block helpers 8/6,800; sum 25/24,866).
+
+W1.5 STATUS: the one outstanding hypothesis measurement is now resolved (falsified, with the
+correct save chain already proven under W1.2). Every never-executed function >=500 insns carries
+a named, evidenced bucket. W1.6 remains open: the 25 HOT functions did not fire under Node
+boot + match entry + saveState, nor in the 823-function Chrome baseline session.

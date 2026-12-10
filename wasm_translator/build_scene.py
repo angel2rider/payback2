@@ -79,8 +79,14 @@ def load_fdes(so):
     return {e["initial_location"]: e["address_range"] // 4 for e in entries}
 
 
-def load_imports():
-    sym = json.load(open(os.path.join(HERE, "symbol_map.json")))
+def load_imports(so_path):
+    sym_path = os.path.join(HERE, "symbol_map.json")
+    if not os.path.exists(sym_path):
+        import make_symbol_map
+        mapping = make_symbol_map.build_map(so_path)
+        payload = json.dumps(mapping, indent=1, sort_keys=True) + chr(10)
+        atomic_write(sym_path, payload.encode())
+    sym = json.load(open(sym_path))
     alias = json.load(open(os.path.join(HERE, "alias_map.json")))
     out = {}
     for table in (sym, alias):
@@ -259,7 +265,7 @@ def main(argv=None):
     md.detail = True
     fdes = load_fdes(a.so)
     segs = T.load_segments(a.so)
-    imports = load_imports()
+    imports = load_imports(a.so)
     missing = [hex(x) for x in ROOT_ADDRS if x not in fdes]
     if missing:
         raise SystemExit("roots without FDE: " + ", ".join(missing))
@@ -391,6 +397,14 @@ def main(argv=None):
     if not a.dry_run:
         atomic_write(a.manifest, (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode())
         print(f"wrote {a.manifest}")
+        asset_manifest_path = os.path.join(HERE, "asset_manifest.json")
+        assets_dir = os.path.join(HERE, "..", "web", "assets")
+        if not os.path.exists(asset_manifest_path) and os.path.isdir(assets_dir):
+            from pathlib import Path
+            import assets_manifest
+            entries = assets_manifest.build_manifest(Path(assets_dir))
+            atomic_write(asset_manifest_path, (json.dumps(entries, indent=2) + "\n").encode())
+            print(f"wrote {asset_manifest_path}: {len(entries)} assets")
     print(f"summary: {len(ranges)}/{len(fdes)} FDE functions, {total_insns} insns, "
           f"{len(warnings)} warnings, {len(calls)} external targets")
     for addr, mnemonic, op in warnings[:20]:

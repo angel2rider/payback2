@@ -279,8 +279,61 @@ export function readToWasm(engine, handle, dst, count) {
 export function getAssetVFS() { return defaultVfs; }
 
 /**
+ * HQ texture sibling for a base texture path, or null when none applies.
+ *
+ * Opt-in enhancement only (see docs/verification/GRAPHICS_HQ_TEXTURES.md):
+ * the shipped guest never requests `_hq` files, so substituting them is a
+ * deliberate deviation from the original asset choice, applied at this fetch
+ * layer only. The guest still opens the base path. Restricted to `.amct`
+ * texture containers so non-texture assets are never rewritten.
+ */
+export function hqSiblingPath(path) {
+  if (typeof path !== "string" || !/\.amct$/i.test(path)) return null;
+  if (/_hq\.amct$/i.test(path)) return null;
+  return path.replace(/\.amct$/i, "_hq.amct");
+}
+
+/**
+ * Plan HQ substitutions for a manifest: one record per base `.amct` entry
+ * whose `<name>_hq.amct` sibling is also listed in the manifest.
+ */
+export function resolveHqSubstitutions(entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  const byPath = new Map();
+  for (const entry of list) {
+    const p = typeof entry === "string" ? entry : entry?.path;
+    if (p) byPath.set(normalizePath(p), entry);
+  }
+  const out = [];
+  for (const entry of list) {
+    const p = typeof entry === "string" ? entry : entry?.path;
+    if (!p) continue;
+    const sibling = hqSiblingPath(p);
+    if (!sibling) continue;
+    const hqEntry = byPath.get(normalizePath(sibling));
+    if (!hqEntry) continue;
+    out.push({
+      basePath: p,
+      hqPath: typeof hqEntry === "string" ? hqEntry : hqEntry.path,
+      baseSize: typeof entry === "string" ? undefined : entry?.size,
+      hqSize: typeof hqEntry === "string" ? undefined : hqEntry?.size,
+    });
+  }
+  return out;
+}
+
+/**
  * Fetch every asset listed in an emitted asset_manifest.json into a VFS.
  * Entries may be `{path, size}` objects or plain path strings.
+ *
+ * Options:
+ * - `hqTextures` (alias `hqVariants`): when true, a base `.amct` entry with
+ *   a `_hq.amct` sibling in the manifest is fetched from the sibling's URL,
+ *   size-checked against the sibling's manifest record, and registered under
+ *   the base path. The sibling entry itself registers the same shared bytes
+ *   under its own path, so the VFS entry count is unchanged and no bytes are
+ *   fetched or stored twice. Default false (library/Node use stays faithful
+ *   to the shipped guest's base-texture choice).
  */
 export async function fetchAssetsFromManifest(manifest, options = {}) {
   const vfs = options.vfs || new AssetVFS();
@@ -289,20 +342,50 @@ export async function fetchAssetsFromManifest(manifest, options = {}) {
   const onError = options.onError || ((err) => {
     if (typeof console !== "undefined" && console.warn) console.warn("[vfs] fetch failed", err);
   });
+  const hqEnabled = options.hqTextures ?? options.hqVariants ?? false;
   const entries = Array.isArray(manifest) ? manifest : (manifest.assets || []);
+  const substitutions = hqEnabled ? resolveHqSubstitutions(entries) : [];
+  const subByBase = new Map(substitutions.map((s) => [normalizePath(s.basePath), s]));
+  const entryByNormalized = new Map();
+  for (const e of entries) {
+    const p = typeof e === "string" ? e : e?.path;
+    if (p) entryByNormalized.set(normalizePath(p), e);
+  }
+  // One fetch per distinct source path: a substituted base entry and its
+  // `_hq` entry share the same Uint8Array, so storage is not duplicated.
+  const fetchCache = new Map();
+  const fetchSource = (sourceEntry, sourcePath) => {
+    const key = normalizePath(sourcePath);
+    if (!fetchCache.has(key)) {
+      fetchCache.set(key, (async () => {
+        const response = await fetchFn(baseUrl + encodeURI(sourcePath));
+        if (!response || !response.ok && response.status !== 0) throw new Error("HTTP " + response?.status);
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        const expected = typeof sourceEntry === "string" ? undefined : sourceEntry?.size;
+        if (expected !== undefined && bytes.byteLength !== expected) {
+          throw new Error("expected " + expected + " bytes, received " + bytes.byteLength);
+        }
+        return bytes;
+      })());
+    }
+    return fetchCache.get(key);
+  };
+  const applied = [];
   await Promise.all(entries.map(async (entry) => {
     const path = typeof entry === "string" ? entry : entry?.path;
     if (!path) return;
+    const sub = hqEnabled ? subByBase.get(normalizePath(path)) : null;
+    const sourcePath = sub ? sub.hqPath : path;
+    const sourceEntry = sub ? entryByNormalized.get(normalizePath(sub.hqPath)) : entry;
     try {
-      const response = await fetchFn(baseUrl + encodeURI(path));
-      if (!response || !response.ok && response.status !== 0) throw new Error(`HTTP ${response?.status}`);
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      if (entry.size !== undefined && bytes.byteLength !== entry.size) {
-        throw new Error(`expected ${entry.size} bytes, received ${bytes.byteLength}`);
-      }
+      const bytes = await fetchSource(sourceEntry, sourcePath);
       vfs.register(path, bytes);
+      if (sub) applied.push({ ...sub });
     } catch (err) { onError(err, path); }
   }));
+  applied.sort((a, b) => a.basePath.localeCompare(b.basePath));
+  vfs.hqTexturesEnabled = Boolean(hqEnabled);
+  vfs.hqSubstitutions = applied;
   return vfs;
 }
 

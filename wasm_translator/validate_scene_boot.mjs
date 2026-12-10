@@ -9,6 +9,7 @@
  *   PB_DEBUG_HOST=1 node ...   # also prints each host call
  */
 import fs from "node:fs";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -20,6 +21,14 @@ import { createSceneRuntime } from "./scene_runtime.mjs";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
 const read = (p) => fs.readFileSync(path.join(HERE, p));
+if (!fs.existsSync(path.join(HERE, "symbol_map.json"))) {
+  const gen = spawnSync("python3", ["make_symbol_map.py"], { cwd: HERE, encoding: "utf8" });
+  if (gen.status !== 0) throw new Error(gen.stderr || gen.stdout || "make_symbol_map.py failed");
+}
+if (!fs.existsSync(path.join(HERE, "asset_manifest.json"))) {
+  const gen = spawnSync("python3", ["assets_manifest.py"], { cwd: HERE, encoding: "utf8" });
+  if (gen.status !== 0) throw new Error(gen.stderr || gen.stdout || "assets_manifest.py failed");
+}
 const TIMEOUT_MS = Number(process.env.PB_SCENE_BOOT_TIMEOUT_MS || 30000);
 const CTORS = ["0x3741d4", "0x374458", "0x129274", "0x12d1f0", "0x305430",
   "0x317a1c", "0x321560", "0x33d248", "0x34a1cc"];

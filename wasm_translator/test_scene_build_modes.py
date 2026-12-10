@@ -16,6 +16,8 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 FIXTURE = HERE / "scheduler_loop.bin"
+import make_test_fixtures
+make_test_fixtures.ensure_fixtures(HERE, ["scheduler_loop.bin"])
 NODE_INSPECT = r"""
 const fs = require('fs');
 const module = new WebAssembly.Module(fs.readFileSync(process.argv[1]));

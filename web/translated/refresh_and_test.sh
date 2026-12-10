@@ -37,6 +37,57 @@ stage_ref() {
   cp -f "$src" "$SCRATCH/refs/$file.png"
   printf '%s\t%s\t%s\t%s\n' "$file" "$src" "$kind" "$label" >> "$REF_TSV"
 }
+# Explicit-supplied references: user-approved PNGs staged HONESTLY as
+# kind=explicit-supplied (never renamed to frame_NNNNN, never paired with a
+# fabricated native.log). The manifest below hashes the real source and the
+# staged copy; acceptance.mjs approves explicit-supplied entries by staged
+# hash alone, so no threshold there is relaxed by this path.
+#   Per label:  PB_REF_<LABEL>_FILE=/path/to/<label>.png   (e.g. PB_REF_BRAWL_MATCH_FILE)
+#   Directory:  PB_EXPLICIT_REFERENCE_DIR=/dir/containing/<label>.png files
+#   Legacy:     PB_MAIN_MENU_REFERENCE / PB_HOW_TO_PLAY_REFERENCE (preserved)
+# A supplied per-label/legacy file that is missing, not a PNG, or not
+# 1920x1080 aborts loudly. In directory mode a label with no <label>.png is
+# simply not supplied; the missing-labels report after the manifest names it
+# and the acceptance gate still fails honestly for that label.
+validate_explicit_ref() {
+  local src="$1" label="$2"
+  if [[ ! -f "$src" ]]; then
+    echo "[refs] FATAL: explicit-supplied reference for label '$label' was supplied but is missing: $src" >&2
+    exit 1
+  fi
+  if ! python3 - "$src" "$label" <<'PY'
+import struct, sys
+src, label = sys.argv[1:3]
+try:
+    header = open(src, "rb").read(24)
+except OSError as error:
+    sys.exit(f"[refs] FATAL: explicit-supplied reference for label '{label}' cannot be read ({src}): {error}")
+if len(header) < 24 or header[:8] != b"\x89PNG\r\n\x1a\n" or header[12:16] != b"IHDR":
+    sys.exit(f"[refs] FATAL: explicit-supplied reference for label '{label}' is not a PNG: {src}")
+width, height = struct.unpack(">II", header[16:24])
+if (width, height) != (1920, 1080):
+    sys.exit(f"[refs] FATAL: explicit-supplied reference for label '{label}' is {width}x{height}, expected 1920x1080: {src}")
+PY
+  then
+    exit 1
+  fi
+}
+stage_explicit_ref() {
+  local src="$1" label="$2" base="$3" dest="$3" n=2
+  validate_explicit_ref "$src" "$label"
+  while awk -F '\t' -v n="$dest" '$1 == n { found = 1 } END { exit !found }' "$REF_TSV"; do
+    dest="${base}${n}"
+    n=$((n + 1))
+  done
+  cp -f "$src" "$SCRATCH/refs/$dest.png"
+  printf '%s\t%s\t%s\t%s\n' "$dest" "$src" explicit-supplied "$label" >> "$REF_TSV"
+  echo "[refs] explicit-supplied $label <- $src (staged as $dest.png)"
+}
+stage_explicit_if_supplied() {
+  [[ -n "$1" ]] || return 0
+  stage_explicit_ref "$1" "$2" "$3"
+}
+EXPECTED_REF_LABELS=(welcome_back main_menu play_submenu campaign_list mission_list brawl_match how_to_play live_hud)
 MATCH_DIR="${PB_MATCH_REFERENCE_DIR:-}"
 INPUT_DIR="${PB_INPUT_REFERENCE_DIR:-}"
 STEER_DIR="${PB_STEERING_REFERENCE_DIR:-}"
@@ -53,8 +104,32 @@ stage_ref "$MATCH_DIR/frame_001000.png" how_to_play_match native-capture how_to_
 # Clean post-Welcome-dismiss main menu: native input-reference frame 375
 # (PLAY / CUSTOMISE / OPTIONS / EXTRAS / HELP), or an explicit user supply.
 stage_ref "$INPUT_DIR/frame_000375.png" main_menu
-stage_ref "${PB_MAIN_MENU_REFERENCE:-}" main_menu_supplied explicit-supplied main_menu
-stage_ref "${PB_HOW_TO_PLAY_REFERENCE:-}" how_to_play_supplied explicit-supplied how_to_play
+stage_explicit_if_supplied "${PB_MAIN_MENU_REFERENCE:-}" main_menu main_menu_supplied
+stage_explicit_if_supplied "${PB_HOW_TO_PLAY_REFERENCE:-}" how_to_play how_to_play_supplied
+# Per-label explicit files for the remaining EXPECTED_REFS labels.
+stage_explicit_if_supplied "${PB_REF_WELCOME_BACK_FILE:-}" welcome_back welcome_back_supplied
+stage_explicit_if_supplied "${PB_REF_MAIN_MENU_FILE:-}" main_menu main_menu_supplied
+stage_explicit_if_supplied "${PB_REF_PLAY_SUBMENU_FILE:-}" play_submenu play_submenu_supplied
+stage_explicit_if_supplied "${PB_REF_CAMPAIGN_LIST_FILE:-}" campaign_list campaign_list_supplied
+stage_explicit_if_supplied "${PB_REF_MISSION_LIST_FILE:-}" mission_list mission_list_supplied
+stage_explicit_if_supplied "${PB_REF_BRAWL_MATCH_FILE:-}" brawl_match brawl_match_supplied
+stage_explicit_if_supplied "${PB_REF_HOW_TO_PLAY_FILE:-}" how_to_play how_to_play_supplied
+stage_explicit_if_supplied "${PB_REF_LIVE_HUD_FILE:-}" live_hud live_hud_supplied
+stage_explicit_if_supplied "${PB_REF_TANK_CONTROLS_FILE:-}" tank_controls tank_controls_supplied
+# Directory mode: <label>.png per label. Present files are validated and
+# staged; absent labels are reported below, not invented.
+EXPLICIT_REF_DIR="${PB_EXPLICIT_REFERENCE_DIR:-}"
+if [[ -n "$EXPLICIT_REF_DIR" ]]; then
+  if [[ ! -d "$EXPLICIT_REF_DIR" ]]; then
+    echo "[refs] FATAL: PB_EXPLICIT_REFERENCE_DIR is not a directory: $EXPLICIT_REF_DIR" >&2
+    exit 1
+  fi
+  for label in "${EXPECTED_REF_LABELS[@]}" tank_controls; do
+    if [[ -f "$EXPLICIT_REF_DIR/$label.png" ]]; then
+      stage_explicit_ref "$EXPLICIT_REF_DIR/$label.png" "$label" "${label}_supplied"
+    fi
+  done
+fi
 # Steering/control raw frames are top-down RGBA with a small ASCII header
 # (port/src/egl_shim.c:1433-34 GL_RGBA; rows flipped at 1597-1635).
 python3 - "$STEER_DIR" "$CONTROL_DIR" "$SCRATCH/refs" "$REF_TSV" "$DRAG_DIR" <<'PY' || true
@@ -114,6 +189,26 @@ for line in open(tsv):
     }
 json.dump(sources, open(out, "w"), indent=2, sort_keys=True)
 print(f"[refs] provenanced manifest: {', '.join(sorted(sources)) or 'NONE'}")
+PY
+# Honest completeness report over EXPECTED_REFS (acceptance.mjs). Missing
+# labels are named here and will fail the gate as no-references; staging
+# never invents a substitute reference.
+python3 - "$SCRATCH/refs/reference_sources.json" <<'PY'
+import json, sys
+expected = ["welcome_back", "main_menu", "play_submenu", "campaign_list",
+            "mission_list", "brawl_match", "how_to_play", "live_hud"]
+try:
+    sources = json.load(open(sys.argv[1]))
+except Exception:
+    sources = {}
+present = {entry.get("label") for entry in sources.values()}
+explicit = sorted({entry["label"] for entry in sources.values()
+                   if entry.get("kind") == "explicit-supplied"})
+missing = [label for label in expected if label not in present]
+print(f"[refs] explicit-supplied labels staged: {', '.join(explicit) or 'NONE'}")
+print(f"[refs] EXPECTED_REFS labels present: {', '.join(l for l in expected if l in present) or 'NONE'}")
+if missing:
+    print(f"[refs] WARNING: missing reference labels (gate will fail no-references for these): {', '.join(missing)}", file=sys.stderr)
 PY
 
 BUILD_SCRIPT="$ROOT/wasm_translator/build_scene.py"

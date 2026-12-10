@@ -156,7 +156,7 @@ export async function createSceneThreads({
   module, memory, createEngine, hostCall,
   stackBase = 0x08000000, stackSize = 0x00400000, stackEnd, slots,
   tlsBase = 0x09000000, tlsStride = 0x00001000, tlsSize, tlsSlots,
-  quantum = 4096, onError, onThread, monotonicMs,
+  quantum = 4096, onError, onThread, monotonicMs, collectNestedStats,
 } = {}) {
   if (!module || !memory || typeof createEngine !== "function" || typeof hostCall !== "function")
     throw new TypeError("createSceneThreads needs module, memory, createEngine and hostCall");
@@ -192,6 +192,16 @@ export async function createSceneThreads({
   const clock = typeof monotonicMs === "function" ? monotonicMs
     : () => (typeof performance !== "undefined" && performance.now)
       ? performance.now() : Date.now();
+
+  // F4 Exp1 attribution (additive, opt-in): per-caller invokeNested counts.
+  // Enabled by collectNestedStats option or ?nestedStats=1; off by default
+  // (one cached boolean check here, no per-call flag work when disabled).
+  const nestedStatsEnabled = collectNestedStats !== undefined ? !!collectNestedStats
+    : (() => { try { return !!(globalThis.location &&
+        new URLSearchParams(globalThis.location.search).has("nestedStats")); }
+      catch { return false; } })();
+  const nestedCallerStats = { qsort: 0, looper: 0, pthread_once: 0, other: 0,
+    total: 0, snapshotAcquires: 0, snapshotRestores: 0 };
 
   function take(list, what) {
     if (!list.length) {
@@ -252,6 +262,80 @@ export async function createSceneThreads({
     }
   }
 
+  // Pooled snapshot frames for the hot invokeNested path (audit H4: ~24% of
+  // entry CPU was snapshot/restore allocation).  The legacy array snapshot
+  // above is retained unchanged for the public snapshotRegisters API, whose
+  // callers may retain the snapshot; invokeNested instead reuses a per-thread
+  // pool of flat frames (globals/values arrays + a preallocated 32-lane FP
+  // bank).  A frame is held out of the pool for the whole nested call, so a
+  // reentrant invokeNested on the same thread acquires a different frame and
+  // can never clobber the suspended caller's saved values.
+  function acquireSnapshotFrame(thread, bindings) {
+    if (nestedStatsEnabled) nestedCallerStats.snapshotAcquires++;
+    const pool = thread._snapPool || (thread._snapPool = []);
+    const frame = pool.pop() || {
+      globals: new Array(bindings.length),
+      values: new Array(bindings.length),
+      fpLow: new Array(32),
+      fpHigh: new Array(32),
+      count: 0,
+      hasFp: false,
+      bindingsRef: null,
+      getLow: null, getHigh: null, setLow: null, setHigh: null,
+    };
+    if (frame.bindingsRef !== bindings) {
+      // First use of this pooled frame. Pools are per-thread and a thread's
+      // bindings are stable for its lifetime (snapshotBindings caches per
+      // raw exports), so the Global objects and FP helper functions are
+      // resolved once here instead of re-walking the [key, global] tuples
+      // and re-reading four export properties on every acquire. Pure
+      // code-cost reduction: the values read/restored and their order are
+      // unchanged (see docs/verification/FPS_ROOT_CAUSE_AB.md arm 3).
+      frame.globals.length = bindings.length;
+      frame.values.length = bindings.length;
+      for (let i = 0; i < bindings.length; i++) frame.globals[i] = bindings[i][1];
+      frame.bindingsRef = bindings;
+      const ex = thread.raw;
+      const getLow = ex.get_fp_bits, setLow = ex.set_fp_bits;
+      const getHigh = ex.get_fp_high_bits, setHigh = ex.set_fp_high_bits;
+      if (typeof getLow === "function" && typeof setLow === "function" &&
+          typeof getHigh === "function" && typeof setHigh === "function") {
+        frame.hasFp = true;
+        frame.getLow = getLow;
+        frame.getHigh = getHigh;
+        frame.setLow = setLow;
+        frame.setHigh = setHigh;
+      } else {
+        frame.hasFp = false;
+        frame.getLow = frame.getHigh = frame.setLow = frame.setHigh = null;
+      }
+    }
+    frame.count = bindings.length;
+    for (let i = 0; i < bindings.length; i++) frame.values[i] = frame.globals[i].value;
+    if (frame.hasFp) {
+      for (let i = 0; i < 32; i++) {
+        frame.fpLow[i] = I64(frame.getLow(i));
+        frame.fpHigh[i] = I64(frame.getHigh(i));
+      }
+    }
+    return frame;
+  }
+  function restoreSnapshotFrame(frame) {
+    if (nestedStatsEnabled) nestedCallerStats.snapshotRestores++;
+    for (let i = 0; i < frame.count; i++) frame.globals[i].value = frame.values[i];
+    if (frame.hasFp) {
+      // Same ordering contract as restoreGlobals: low lane first, then high.
+      for (let i = 0; i < 32; i++) {
+        frame.setLow(i, frame.fpLow[i], 64);
+        frame.setHigh(i, frame.fpHigh[i]);
+      }
+    }
+  }
+  function releaseSnapshotFrame(thread, frame) {
+    const pool = thread._snapPool || (thread._snapPool = []);
+    if (pool.length < 8) pool.push(frame);
+  }
+
   /** A posted yield is a macrotask, but during teardown it must not run and
    *  resume the guest: that would restart a persistent loop forever. */
   function yieldPromise(thread) {
@@ -288,6 +372,7 @@ export async function createSceneThreads({
       dtors: [],
       invoke: (name, ...args) => invoke(thread, name, ...args),
       nested: (name, ...args) => invokeNested(thread, name, args),
+      nestedTagged: (caller, name, ...args) => invokeNested(thread, name, args, caller),
       toString: () => `thread#${id}`,
     };
     thread.completion.catch(() => { /* joiner, if any, sees the rejection */ });
@@ -426,13 +511,21 @@ export async function createSceneThreads({
   }
 
   /** Reentrant callback from inside a host handler of the same thread. */
-  async function invokeNested(thread, nameOrAddress, args = []) {
+  async function invokeNested(thread, nameOrAddress, args = [], caller = "other") {
     if (disposed) throw new SceneThreadsDisposedError();
+    if (nestedStatsEnabled) {
+      nestedCallerStats[caller === "qsort" || caller === "looper" ||
+        caller === "pthread_once" ? caller : "other"]++;
+      nestedCallerStats.total++;
+    }
     await thread.ready;
     const fn = resolveName(thread, nameOrAddress);
-    const snap = snapshotGlobals(thread);
+    const frame = acquireSnapshotFrame(thread, snapshotBindings(thread.raw));
     try { return I64(await fn(...callArgs(thread, nameOrAddress, args))); }
-    finally { restoreGlobals(snap); }
+    finally {
+      try { restoreSnapshotFrame(frame); }
+      finally { releaseSnapshotFrame(thread, frame); }
+    }
   }
 
   function releaseThread(thread) {
@@ -519,6 +612,8 @@ export async function createSceneThreads({
     callMain: (name, ...args) => invoke(main, name, ...args),
     invoke,
     invokeNested,
+    nestedStats: () => ({ enabled: nestedStatsEnabled, ...nestedCallerStats }),
+    resetNestedStats: () => { for (const k of Object.keys(nestedCallerStats)) nestedCallerStats[k] = 0; },
     spawn,
     createWorker,
     releaseWorker,
@@ -780,7 +875,7 @@ export function createSceneThreadShims({ threads, stats = null } = {}) {
     if (outs.data) writeInt(t.engine, outs.data, hit.reg.data);
     if (hit.reg.cb)
       return Promise.resolve(threads.invokeNested(t, hit.reg.cb,
-        [I64(hit.reg.fd), I64(hit.events), hit.reg.data])).then(I64);
+        [I64(hit.reg.fd), I64(hit.events), hit.reg.data], "looper")).then(I64);
     return I64(hit.reg.ident);
   }
 
@@ -1014,7 +1109,7 @@ export function createSceneThreadShims({ threads, stats = null } = {}) {
       }
       o.state = "running"; o.owner = t; o.fn = fn;
       return Promise.resolve()
-        .then(() => threads.invokeNested(t, fn, []))
+        .then(() => threads.invokeNested(t, fn, [], "pthread_once"))
         .then(() => { o.state = "done"; for (const w of [...o.waiters]) w.finish(0); return I64(0); })
         .catch((e) => {
           o.state = "new"; o.owner = null;

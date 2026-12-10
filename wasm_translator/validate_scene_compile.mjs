@@ -9,6 +9,7 @@
  * SCENE_THREADS_WASM) to validate a bounded build_scene.py artifact instead.
  */
 import fs from "node:fs";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -145,7 +146,19 @@ check("dense dispatch records unknown + forwards 9 positional i64 values",
 // The JSPI scheduler sets slice_budget=4 in a macrotask before resume; the
 // compiler must not overwrite it with BLOCK_QUANTUM=1024 afterwards.
 try {
-  const loopMod = await WebAssembly.compile(fs.readFileSync(path.join(HERE, "scheduler_loop.wasm")));
+  const loopWasm = path.join(HERE, "scheduler_loop.wasm");
+  if (!fs.existsSync(loopWasm)) {
+    const loopBin = path.join(HERE, "scheduler_loop.bin");
+    const fix = spawnSync("python3", ["make_test_fixtures.py", "scheduler_loop.bin"],
+      { cwd: HERE, encoding: "utf8" });
+    if (fix.status !== 0) throw new Error(fix.stderr || fix.stdout || "make_test_fixtures.py failed");
+    const tr = spawnSync("python3", [
+      "translate_cfg.py", "--file", loopBin, "--ranges", "0:5",
+      "--out", loopWasm, "--scene-abi", "--preserve-state", "--internal-calls",
+    ], { cwd: HERE, encoding: "utf8" });
+    if (tr.status !== 0) throw new Error(tr.stderr || tr.stdout || "scheduler_loop build failed");
+  }
+  const loopMod = await WebAssembly.compile(fs.readFileSync(loopWasm));
   const callLoop = async (jspi) => {
     const events = [];
     let budget = null;
