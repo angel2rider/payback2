@@ -714,28 +714,40 @@ export function createSceneLibc(options = {}) {
         throw new RangeError(`qsort array 0x${base.toString(16)}+${total} is not mapped`);
       const thread = threads?.getByEngine(e);
       if (!thread) throw new Error("qsort needs the calling scene thread's nested guest calls");
-      const compare = async (a, b) => {
-        const result = await (thread.nestedTagged
-          ? thread.nestedTagged("qsort", cmp, BigInt(a), BigInt(b))
-          : thread.nested(cmp, BigInt(a), BigInt(b)));
-        return Number(BigInt.asIntN(32, result));
-      };
       // Sort the original guest addresses so comparisons never need relocated
-      // copies. Commit the resulting permutation only after all calls succeed.
-      let order = Array.from({ length: n }, (_, i) => base + i * size);
-      let scratch = new Array(n);
-      for (let width = 1; width < n; width *= 2) {
-        for (let left = 0; left < n; left += 2 * width) {
-          const mid = Math.min(left + width, n), right = Math.min(left + 2 * width, n);
-          let i = left, j = mid, k = left;
-          while (i < mid && j < right) {
-            const c = await compare(order[i], order[j]);
-            scratch[k++] = c <= 0 ? order[i++] : order[j++];
+      // copies. Commit the resulting permutation only after all calls succeed:
+      // mergeSort returns the order only on success, so a comparator throw
+      // rejects before the mem_write below, exactly as the per-compare path.
+      const mergeSort = async (callCompare) => {
+        const compare = async (a, b) =>
+          Number(BigInt.asIntN(32, await callCompare(BigInt(a), BigInt(b))));
+        let order = Array.from({ length: n }, (_, i) => base + i * size);
+        let scratch = new Array(n);
+        for (let width = 1; width < n; width *= 2) {
+          for (let left = 0; left < n; left += 2 * width) {
+            const mid = Math.min(left + width, n), right = Math.min(left + 2 * width, n);
+            let i = left, j = mid, k = left;
+            while (i < mid && j < right) {
+              const c = await compare(order[i], order[j]);
+              scratch[k++] = c <= 0 ? order[i++] : order[j++];
+            }
+            while (i < mid) scratch[k++] = order[i++];
+            while (j < right) scratch[k++] = order[j++];
           }
-          while (i < mid) scratch[k++] = order[i++];
-          while (j < right) scratch[k++] = order[j++];
+          [order, scratch] = [scratch, order];
         }
-        [order, scratch] = [scratch, order];
+        return order;
+      };
+      // F4 Phase B: one snapshot for the whole sort (see invokeNestedBatch).
+      // Thread stubs without nestedBatch keep the per-compare fallback.
+      let order;
+      if (typeof thread.nestedBatch === "function") {
+        order = await thread.nestedBatch("qsort", cmp, (call) => mergeSort(call));
+      } else {
+        const callCompare = async (...args) => BigInt.asIntN(64, await (thread.nestedTagged
+          ? thread.nestedTagged("qsort", cmp, ...args)
+          : thread.nested(cmp, ...args)));
+        order = await mergeSort(callCompare);
       }
       const out = new Uint8Array(total);
       for (let i = 0; i < n; i++) {

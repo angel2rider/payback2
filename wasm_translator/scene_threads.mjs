@@ -373,6 +373,7 @@ export async function createSceneThreads({
       invoke: (name, ...args) => invoke(thread, name, ...args),
       nested: (name, ...args) => invokeNested(thread, name, args),
       nestedTagged: (caller, name, ...args) => invokeNested(thread, name, args, caller),
+      nestedBatch: (caller, name, run) => invokeNestedBatch(thread, name, caller, run),
       toString: () => `thread#${id}`,
     };
     thread.completion.catch(() => { /* joiner, if any, sees the rejection */ });
@@ -528,6 +529,47 @@ export async function createSceneThreads({
     }
   }
 
+  /** Batch form of invokeNested for a host handler that calls the same guest
+   *  function many times in a row (qsort's comparator): ONE pooled snapshot
+   *  frame is acquired before `run` and restored/released in a finally,
+   *  however many `call(...)` invocations `run` makes, instead of one
+   *  acquire/restore pair per call.  Sound because the handler's own state
+   *  lives in JS (qsort's heap `order[]`), not in guest registers, and each
+   *  guest call re-enters through the ABI (explicit X0/X1 args padded by
+   *  callArgs, result read from X0): a conforming comparator neither reads
+   *  incoming caller-saved registers nor depends on a previous comparator's
+   *  clobbers, which the single restore discards.  Linear memory (incl. the
+   *  TLS errno slot) is shared and was never snapshotted, as before.  A
+   *  nested call *inside* a comparator (recursive qsort, looper, ...) goes
+   *  through invokeNested, acquires a different pooled frame, snapshots the
+   *  then-current mid-comparator globals and restores exactly those; the
+   *  outer frame's saved caller values stay untouched.  Stats: each `call`
+   *  still counts as one nested call for `caller`; snapshotAcquires/Restores
+   *  collapse to one per batch. */
+  async function invokeNestedBatch(thread, nameOrAddress, caller, run) {
+    if (disposed) throw new SceneThreadsDisposedError();
+    if (typeof run !== "function")
+      throw new TypeError("invokeNestedBatch needs a run callback");
+    await thread.ready;
+    const fn = resolveName(thread, nameOrAddress);
+    const frame = acquireSnapshotFrame(thread, snapshotBindings(thread.raw));
+    try {
+      const call = async (...args) => {
+        if (disposed) throw new SceneThreadsDisposedError();
+        if (nestedStatsEnabled) {
+          nestedCallerStats[caller === "qsort" || caller === "looper" ||
+            caller === "pthread_once" ? caller : "other"]++;
+          nestedCallerStats.total++;
+        }
+        return I64(await fn(...callArgs(thread, nameOrAddress, args)));
+      };
+      return await run(call);
+    } finally {
+      try { restoreSnapshotFrame(frame); }
+      finally { releaseSnapshotFrame(thread, frame); }
+    }
+  }
+
   function releaseThread(thread) {
     if (thread.released) return;
     thread.released = true;
@@ -612,6 +654,7 @@ export async function createSceneThreads({
     callMain: (name, ...args) => invoke(main, name, ...args),
     invoke,
     invokeNested,
+    invokeNestedBatch,
     nestedStats: () => ({ enabled: nestedStatsEnabled, ...nestedCallerStats }),
     resetNestedStats: () => { for (const k of Object.keys(nestedCallerStats)) nestedCallerStats[k] = 0; },
     spawn,
