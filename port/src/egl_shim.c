@@ -1429,7 +1429,11 @@ static double now_ms(void)
 
 static void present_surface(EGLSurface s)
 {
-    if (!pb_window_ready()) return;
+    /* Headless (PB_HEADLESS): no window, so pb_window_ready() stays false and
+     * presentation is a no-op.  When PB_DUMP_FRAME is requested, fall through
+     * so the existing readback/dump below runs off the pbuffer (the publish
+     * at the end frees the buffer when headless).  Unset: identical to before. */
+    if (!pb_window_ready() && !getenv("PB_DUMP_FRAME")) return;
     surf_rec *r = surf_find(s);
     if (!r || r->w <= 0 || r->h <= 0) return;
 

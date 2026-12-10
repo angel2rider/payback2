@@ -53,6 +53,11 @@ const QUANTUM = Number.isInteger(_quantum) && _quantum > 0 ? _quantum : null;
 const _telemetry = QUERY.get("telemetry");
 const CALL_TRACE_MODE = (_telemetry === "off" || _telemetry === "sample16") ? _telemetry : null;
 const PUMP_LIGHT = QUERY.get("pumpLight") === "1";
+// Audio pump trigger (F5 phase 1, opt-in; default OFF = pump from frame()
+// exactly as before). ?pumpTimer=1 moves the trigger to a step-quiescent
+// 12 ms timer (see the pump-timer block at the visibilitychange handler);
+// pumpAudio() in scene_runtime.mjs is unchanged in both modes.
+const PUMP_TIMER = QUERY.get("pumpTimer") === "1";
 // FPS meter + adaptive quality governor (docs/verification/FPS_GOVERNOR.md).
 // The <=2Hz meter is DEFAULT ON (status line + fixed #fpshud HUD, updated in
 // the same throttled block; see docs/verification/FPS_METER_VISIBILITY_FIX.md).
@@ -182,6 +187,8 @@ const provenance = {
   hqTexturesEnabled: HQ_TEXTURES,
   hqTexturesAutoEligible: HQ_AUTO,
   fpsMeterEnabled: FPS_METER,
+  pumpTimerEnabled: PUMP_TIMER,
+  pumpTimer: null, // live counters once the ?pumpTimer=1 chain starts
   governorEnabled: GOVERNOR_ON,
   resScaleBoot: BOOT_SCALE,
   resScaleManual: RES_SCALE_MANUAL,
@@ -610,7 +617,7 @@ async function start() {
           if (hudEl) {
             hudEl.hidden = false;
             hudEl.textContent =
-              `FPS ${provenance.fpsMeter.presentsPerSec}/s gap95 ${provenance.fpsMeter.gapP95Ms}ms max ${provenance.fpsMeter.gapMaxMs}ms` + String.fromCharCode(10) +
+              `${provenance.fpsMeter.presentsPerSec} presents/s gap95 ${provenance.fpsMeter.gapP95Ms}ms max ${provenance.fpsMeter.gapMaxMs}ms` + String.fromCharCode(10) +
               `${canvas.width}x${canvas.height} HQ${HQ_TEXTURES ? "on" : "off"} gov${GOVERNOR_ON ? GOV_STEPS[govStepIdx] : "off"} presents ${provenance.presents}`;
           }
         }
@@ -964,8 +971,69 @@ async function start() {
     escapeGate.clear();
     cleanupDesktop("blur");
   });
+  // ?pumpTimer=1 (opt-in, default OFF): step-quiescent timer pump (F5
+  // phase 1). Only the trigger moves out of frame(); runtime.pumpAudio()
+  // itself is unchanged. The 12 ms poll skips while a runtime.step() slice
+  // is in flight (`stepping` -- declared here so this gate and frame() share
+  // one flag) and retries after ~4 ms, so the guest callback never fires
+  // mid-step but no longer waits for the next rAF after settle. Suspended
+  // while hidden (pending tick cleared, no ticks at all), resumed on
+  // visible by the visibilitychange handler below, and stopped for good
+  // when stopped / context-lost / disposed. Never starts when audio is
+  // disabled (?audio=0), preserving that contract.
+  let stepping = false;
+  let pumpTimerId = null;
+  let pumpTimerSuspended = false;
+  const pumpTimerStats = { ticks: 0, calls: 0, skippedStepping: 0, skippedHidden: 0, errors: 0 };
+  function pumpTimerTerminal() {
+    return stopped || provenance.webglContextLost || !!runtime?.stats?.disposed;
+  }
+  function schedulePumpTimer(delayMs) {
+    if (!PUMP_TIMER || !AUDIO_ENABLED || pumpTimerSuspended || pumpTimerId != null) return;
+    if (pumpTimerTerminal()) return;
+    pumpTimerId = setTimeout(pumpTimerTick, delayMs);
+  }
+  function pumpTimerTick() {
+    pumpTimerId = null;
+    if (pumpTimerTerminal()) return; // terminal: chain ends, never rescheduled
+    pumpTimerStats.ticks++;
+    if (pumpTimerSuspended || document.hidden) {
+      pumpTimerStats.skippedHidden++;
+      pumpTimerSuspended = true; // the visible transition restarts the chain
+      return;
+    }
+    if (stepping) {
+      pumpTimerStats.skippedStepping++;
+      schedulePumpTimer(4);
+      return;
+    }
+    if (typeof runtime?.pumpAudio === "function") {
+      pumpTimerStats.calls++;
+      try { runtime.pumpAudio(); }
+      catch (err) { pumpTimerStats.errors++; log(`pumpAudio (timer) error: ${err.message || err}`); }
+    }
+    schedulePumpTimer(12);
+  }
+  function startPumpTimer() {
+    if (!PUMP_TIMER) return;
+    if (!AUDIO_ENABLED) { log("audio pump timer: not started (?audio=0)"); return; }
+    if (typeof runtime?.pumpAudio !== "function") return;
+    provenance.pumpTimer = pumpTimerStats;
+    pumpTimerSuspended = document.hidden;
+    log("audio pump timer: ?pumpTimer=1 step-quiescent 12ms poll (pump removed from frame())");
+    schedulePumpTimer(12);
+  }
+  function suspendPumpTimer() {
+    pumpTimerSuspended = true;
+    if (pumpTimerId != null) { clearTimeout(pumpTimerId); pumpTimerId = null; }
+  }
+  function resumePumpTimer() {
+    pumpTimerSuspended = false;
+    schedulePumpTimer(12);
+  }
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
+      suspendPumpTimer(); // ?pumpTimer=1 chain halts while hidden (no ticks)
       cancelActivePointers("hidden");
       escapeGate.clear();
       cleanupDesktop("hidden");
@@ -977,6 +1045,7 @@ async function start() {
         runtime.saveState().catch((err) => log(`saveState (hidden) failed: ${err?.message || err}`));
       }
     } else if (!stopped) {
+      resumePumpTimer(); // ?pumpTimer=1 chain restarts (no-op if already running)
       // Visible again.  Resume the Web Audio sink first (it may have been
       // suspended while hidden; only if a gesture ever unlocked it), then
       // restore music only if it was playing before the hide -- the bridge
@@ -1225,7 +1294,7 @@ async function start() {
   // still signalled only by real guest EGL swaps through onPresent. step() is
   // async (JSPI can suspend for thousands of ticks): only one slice may be in
   // flight, and the next rAF is scheduled only after it settles.
-  let stepping = false;
+  // (`stepping` itself is declared above, next to the pump-timer gate.)
   async function frame() {
     if (stopped || stepping) return;
     stepping = true;
@@ -1241,10 +1310,16 @@ async function start() {
       // buffer duration (23.2 ms for 4096 bytes at 44.1 kHz/16-bit/stereo), so
       // calling it every frame does not mean pumping every frame.  It is a
       // hard-guarded shell: it never throws and disables itself on a fault.
-      // NOTE: a timer-decoupled pump was tried and reverted in the FPS
-      // optimization pass (see docs/verification/FPS_OPTIMIZATION_IMPLEMENTATION.md):
-      // firing mid-step changed guest-thread interleaving with no measured gain.
-      if (typeof runtime.pumpAudio === "function") {
+      // NOTE (F5 phase 1): a prior ungated timer pump was tried and reverted
+      // in the FPS optimization pass (no measured gain, in-match audio tails
+      // degraded; see docs/verification/FPS_OPTIMIZATION_IMPLEMENTATION.md).
+      // Two trigger modes, pumpAudio() itself unchanged in both:
+      //  - default (OFF): pumped here, after step() settles (rAF/settle-gated).
+      //  - ?pumpTimer=1: removed from frame(); the step-quiescent 12 ms timer
+      //    above is the only trigger -- it skips while `stepping`, so the
+      //    guest callback still never fires mid-step, but pumping no longer
+      //    waits for the next rAF after settle.
+      if (!PUMP_TIMER && typeof runtime.pumpAudio === "function") {
         try { runtime.pumpAudio(); } catch (err) { log(`pumpAudio error: ${err.message || err}`); }
       }
     } catch (err) {
@@ -1255,8 +1330,10 @@ async function start() {
     }
     if (healthy && !stopped) requestAnimationFrame(frame);
   }
-  if (!NO_STEP) requestAnimationFrame(frame);
-  else log("diagnostic noStep=1: engine step loop disabled");
+  if (!NO_STEP) {
+    requestAnimationFrame(frame);
+    startPumpTimer(); // after BOOT OK (above); no-op unless ?pumpTimer=1
+  } else log("diagnostic noStep=1: engine step loop disabled");
 }
 
 start().catch((err) => fail("unhandled startup", err));

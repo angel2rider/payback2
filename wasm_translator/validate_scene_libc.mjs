@@ -303,6 +303,103 @@ check('rename/remove operate only on platform files (native names)', () => {
   assert.ok(call(h, 'fopen', e, a, b), 'real asset still opens read-only');
 });
 
+check('persist delete/save on remove/rename/unlink; detached fclose does not resurrect', () => {
+  const calls = [];
+  const data = new Map();
+  const persist = {
+    loadAll: () => [...data.entries()].map(([k, v]) => [k, v.slice()]),
+    save: (p, bytes) => { const c = Uint8Array.from(bytes); calls.push(['save', p, c]); data.set(p, c); },
+    delete: (p) => { calls.push(['delete', p]); data.delete(p); },
+  };
+  const lc = createSceneLibc({
+    memory: buffer, heapBase: 0x06620000, heapEnd: 0x06630000, persist, now: () => NOW,
+  });
+  const lh = lc.handlers;
+  const le = makeEngine(buffer);
+  const a = 0x02510000, b = a + 0x100, payload = a + 0x200, mode = a + 0x300;
+  const seed = (name, bytes) => {
+    wstr(le, a, '/files/' + name); wstr(le, mode, 'wb');
+    const f = call(lh, 'fopen', le, a, mode);
+    assert.ok(f, 'seed fopen ' + name);
+    le.mem_write(payload, bytes);
+    assert.equal(call(lh, 'fwrite', le, payload, 1, bytes.length, f), bytes.length);
+    assert.equal(call(lh, 'fclose', le, f), 0);
+  };
+  // seed -> rename: delete(from) + save(to), old key gone ("resurrect every boot" fix)
+  seed('Seed.sav', new Uint8Array([9, 8, 7]));
+  assert.deepEqual(data.get('Seed.sav'), new Uint8Array([9, 8, 7]));
+  calls.length = 0;
+  wstr(le, b, '/files/Renamed.sav');
+  assert.equal(call(lh, 'rename', le, a, b), 0);
+  assert.ok(calls.some((x) => x[0] === 'delete' && x[1] === 'Seed.sav'), 'rename deletes persisted from');
+  assert.ok(calls.some((x) => x[0] === 'save' && x[1] === 'Renamed.sav'
+    && x[2].length === 3 && x[2][0] === 9), 'rename saves persisted to');
+  assert.ok(!data.has('Seed.sav') && data.has('Renamed.sav'));
+  // detached handle: open+write, remove while open, then fclose must not re-save
+  wstr(le, a, '/files/Renamed.sav'); wstr(le, mode, 'wb');
+  const g = call(lh, 'fopen', le, a, mode);
+  assert.ok(g);
+  le.mem_write(payload, new Uint8Array([1, 1]));
+  assert.equal(call(lh, 'fwrite', le, payload, 1, 2, g), 2);
+  calls.length = 0;
+  assert.equal(call(lh, 'remove', le, a), 0);
+  assert.ok(calls.some((x) => x[0] === 'delete' && x[1] === 'Renamed.sav'), 'remove deletes persisted key');
+  assert.ok(!data.has('Renamed.sav'));
+  calls.length = 0;
+  assert.equal(call(lh, 'fclose', le, g), 0);
+  assert.ok(!calls.some((x) => x[0] === 'save'), 'detached fclose must not re-save after remove');
+  assert.ok(!data.has('Renamed.sav'), 'detached fclose must not resurrect the deleted save');
+  // unlink aliases remove (incl. persisted delete)
+  seed('Second.sav', new Uint8Array([5]));
+  calls.length = 0;
+  wstr(le, a, '/files/Second.sav');
+  assert.equal(call(lh, 'unlink', le, a), 0);
+  assert.ok(calls.some((x) => x[0] === 'delete' && x[1] === 'Second.sav'), 'unlink deletes persisted key');
+  assert.ok(!data.has('Second.sav'));
+  assert.equal(call(lh, 'unlink', le, a), -1, 'second unlink fails');
+  // truncate-to-empty flush deletes the persisted copy (no stale bytes on reboot)
+  seed('Third.sav', new Uint8Array([4, 4]));
+  calls.length = 0;
+  wstr(le, a, '/files/Third.sav'); wstr(le, mode, 'wb');
+  const t = call(lh, 'fopen', le, a, mode);
+  assert.ok(t);
+  assert.equal(call(lh, 'fclose', le, t), 0);
+  assert.ok(calls.some((x) => x[0] === 'delete' && x[1] === 'Third.sav'), 'empty flush deletes persisted key');
+  assert.ok(!data.has('Third.sav'));
+  // reboot in validator terms: a fresh libc over the same store restores none of the deleted files
+  const lc2 = createSceneLibc({
+    memory: buffer, heapBase: 0x06620000, heapEnd: 0x06630000, persist, now: () => NOW,
+  });
+  wstr(le, a, '/files/Renamed.sav'); wstr(le, mode, 'rb');
+  assert.equal(call(lc2.handlers, 'fopen', le, a, mode), 0, 'deleted save does not resurrect on reboot');
+});
+
+check('persist without delete: remove/rename/unlink do not crash', () => {
+  const data = new Map();
+  const persist = {
+    loadAll: () => [...data.entries()].map(([k, v]) => [k, v.slice()]),
+    save: (p, bytes) => data.set(p, Uint8Array.from(bytes)),
+    // deliberately no delete: guarded calls must no-op
+  };
+  const lc = createSceneLibc({
+    memory: buffer, heapBase: 0x06620000, heapEnd: 0x06630000, persist, now: () => NOW,
+  });
+  const lh = lc.handlers;
+  const le = makeEngine(buffer);
+  const a = 0x02520000, b = a + 0x100, mode = a + 0x200, payload = a + 0x300;
+  wstr(le, a, '/files/Only.sav'); wstr(le, mode, 'wb');
+  const f = call(lh, 'fopen', le, a, mode);
+  assert.ok(f);
+  le.mem_write(payload, new Uint8Array([2]));
+  call(lh, 'fwrite', le, payload, 1, 1, f);
+  assert.equal(call(lh, 'fclose', le, f), 0);
+  wstr(le, b, '/files/Only2.sav');
+  assert.equal(call(lh, 'rename', le, a, b), 0);
+  wstr(le, a, '/files/Only2.sav');
+  assert.equal(call(lh, 'unlink', le, a), 0);
+  assert.equal(call(lh, 'remove', le, a), -1);
+});
+
 // --- follow-up regressions -------------------------------------------------
 check('free list splits, coalesces and reclaims the heap tail', () => {
   const small = createSceneLibc({ memory: buffer, heapBase: 0x06600000, heapEnd: 0x06610000 });

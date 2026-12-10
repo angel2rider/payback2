@@ -95,7 +95,9 @@ export function createSceneLibc(options = {}) {
     maxStringBytes = DEFAULT_MAX_STRING,
     maxFileBytes = DEFAULT_MAX_FILE,
     sFBase = 0,
-    // Optional save persistence: { loadAll(): [path, Uint8Array][], save(path, Uint8Array): void }.
+    // Optional save persistence: { loadAll(): [path, Uint8Array][], save(path, Uint8Array): void, delete?(path): void }.
+    // delete is optional: remove/unlink/rename call it (guarded) when present so a deleted
+    // save does not resurrect on the next boot; loadAll/save-only stores keep working.
     // The engine writes its own /files/*.sav and *.ini through fopen("wb")+fwrite and
     // reads them back with fopen("rb") on the NEXT boot.  Without a backend those bytes
     // die with the page, so the boot-time save parser (a 34,847-instruction switch) can
@@ -249,9 +251,18 @@ export function createSceneLibc(options = {}) {
       onLog(`[libc] persist.loadAll failed: ${e.message}`);
     }
   }
+  function persistDelete(key) {
+    if (!persist || typeof persist.delete !== "function") return;
+    try { persist.delete(key); }
+    catch (e) { persistErrors++; onLog(`[libc] persist.delete(${key}) failed: ${e.message}`); }
+  }
   function flushPersist(st) {
-    if (!persist || typeof persist.save !== "function") return;
-    if (!st || st.kind !== "file" || !st.file || st.file.size <= 0) return;
+    if (!persist || !st || st.kind !== "file" || !st.file) return;
+    // Detached handle (its file was removed/renamed/replaced): never resurrect
+    // the old path. Truncate/rewrite keep the same entry object, so they pass.
+    if (files.get(st.path) !== st.file) return;
+    if (st.file.size <= 0) { persistDelete(st.path); return; }
+    if (typeof persist.save !== "function") return;
     try { persist.save(st.path, st.file.bytes.slice(0, st.file.size)); }
     catch (e) { persistErrors++; onLog(`[libc] persist.save(${st.path}) failed: ${e.message}`); }
   }
@@ -971,9 +982,11 @@ export function createSceneLibc(options = {}) {
       const key = pathKey(cString(e, e.reg_read_i64(0)));
       if (!key || assetBytes(key)) return -1; // VFS assets are immutable
       const existed = files.delete(key);
+      if (existed) persistDelete(key);
       onLog(`[libc remove("${key}")] -> ${existed ? 0 : -1}`);
       return existed ? 0 : -1;
     },
+    unlink(e) { return handlers.remove(e); },
     rename(e) {
       const from = pathKey(cString(e, e.reg_read_i64(0)));
       const to = pathKey(cString(e, e.reg_read_i64(1)));
@@ -982,6 +995,11 @@ export function createSceneLibc(options = {}) {
       if (!f) return -1;
       files.delete(from);
       files.set(to, f);
+      persistDelete(from);
+      if (f.size > 0 && persist && typeof persist.save === "function") {
+        try { persist.save(to, f.bytes.slice(0, f.size)); }
+        catch (e) { persistErrors++; onLog(`[libc] persist.save(${to}) failed: ${e.message}`); }
+      }
       onLog(`[libc rename("${from}", "${to}")] -> 0`);
       return 0;
     },

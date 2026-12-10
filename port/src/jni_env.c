@@ -331,6 +331,26 @@ static uint64_t j_CallObject(void *e, uint64_t obj, uint64_t id, uint64_t va)
         pb_jni_note(cls_of(id), name_of_jref(id, "obj"), "", h);
         return h;
     }
+    if (m && m->kind == K_ID && !strcmp(m->name, "GMS_getCurrentPlayerId") &&
+        getenv("PB_NET_TEST")) {
+        /* PB_NET_TEST only: a REAL JString (K_STR, as ANDROID_getLanguage)
+         * carrying a synthetic ID so the guest-side getCurrentPlayerId
+         * identity check can proceed. The generic K_OBJ mint below reads
+         * back as "" via GetStringUTFLength. This is NOT a real Google
+         * sign-in: no token or Play Games identity exists, and no server
+         * acceptance is implied. Default (PB_NET_TEST unset) falls through
+         * to the generic mint unchanged. */
+        static int logged;
+        uint64_t h = mint(K_STR, 0, 0, 0);
+        jref *r = deref(h);
+        if (r) r->str = strdup("pb-net-test-player");
+        if (!logged) {
+            logged = 1;
+            pb_log("[jni][PB_NET_TEST] GMS_getCurrentPlayerId -> SYNTHETIC \"pb-net-test-player\" (SYNTHETIC, not a real Google sign-in)\n");
+        }
+        pb_jni_note(cls_of(id), name_of_jref(id, "obj"), "", h);
+        return h;
+    }
     {
         uint64_t h = mint(K_OBJ, cls_of(id), name_of_jref(id, "obj"), 0);
         pb_jni_note(cls_of(obj), name_of_jref(id, "obj"), "", h);
@@ -346,6 +366,21 @@ static uint64_t j_CallStaticObject(void *e, uint64_t cls, uint64_t id, uint64_t 
         jref *r = deref(h);
         if (r) r->str = strdup(lang);
         pb_log("[jni] ANDROID_getLanguage (static) -> \"%s\"\n", lang);
+        pb_jni_note(cls_of(cls), name_of_jref(id, "obj"), "", h);
+        return h;
+    }
+    if (m && m->kind == K_ID && !strcmp(m->name, "GMS_getCurrentPlayerId") &&
+        getenv("PB_NET_TEST")) {
+        /* See j_CallObject: PB_NET_TEST-only synthetic JString ID;
+         * not a real Google sign-in. Default falls through unchanged. */
+        static int logged;
+        uint64_t h = mint(K_STR, 0, 0, 0);
+        jref *r = deref(h);
+        if (r) r->str = strdup("pb-net-test-player");
+        if (!logged) {
+            logged = 1;
+            pb_log("[jni][PB_NET_TEST] GMS_getCurrentPlayerId -> SYNTHETIC \"pb-net-test-player\" (SYNTHETIC, not a real Google sign-in)\n");
+        }
         pb_jni_note(cls_of(cls), name_of_jref(id, "obj"), "", h);
         return h;
     }

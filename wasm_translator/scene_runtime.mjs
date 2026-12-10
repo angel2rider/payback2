@@ -861,6 +861,13 @@ export async function createSceneRuntime(opts = {}) {
           localStorage.setItem(PREFIX + path, b64(bytes));
         } catch (e) { stats.warnings.push(`save persist failed: ${e.message}`); }
       },
+      delete(path) {
+        try {
+          localStorage.removeItem(PREFIX + path);
+          const paths = JSON.parse(localStorage.getItem(INDEX) || "[]").filter((p) => p !== path);
+          localStorage.setItem(INDEX, JSON.stringify(paths));
+        } catch (e) { stats.warnings.push(`save delete failed: ${e.message}`); }
+      },
     };
   })();
   const vfs = opts.vfs || new AssetVFS({ bufferBase: L.vfsBase, engine: adapter.engine });
