@@ -690,6 +690,38 @@ static void pb_save_state_flush(void *env, uint64_t game)
     pb_log("[save] PB_SAVE_STATE flush window elapsed\n");
 }
 
+/* Graceful-exit teardown (H1): returning from main runs libc exit(), which
+ * runs guest __cxa_atexit dtors (Photon pool dtors free their chunks) while
+ * detached guest threads are still live and freeing pooled strings --
+ * MemoryPool::dealloc(this=NULL) SIGSEGV at img+0x346424.  There is no
+ * host join/quiesce API for guest threads (pb.h exposes only the guest's
+ * own per-thread pthread_join; detached threads cannot be joined), and
+ * the SIGKILL-kept-alive discriminator proved the crash is the exit path,
+ * not session activity.  So on graceful exits only -- after the save
+ * flush above has completed its 1s consume window -- terminate with
+ * _exit(code): no atexit handlers, host or guest, and no dtors run while
+ * guest threads live.  Tradeoff, acceptable only at this point: guest
+ * dtors are skipped entirely (their only remaining effects would be
+ * in-process cleanup the OS undoes at process exit), and any host atexit
+ * cleanup is likewise skipped.  Exit codes are unchanged.  Never use this
+ * mid-run.  PB_EXIT_ATEXIT=1 restores the old return-from-main path for
+ * debugging.  Returns code only on the opt-out path. */
+static int pb_graceful_exit(int code)
+{
+    const char *atexit_env = getenv("PB_EXIT_ATEXIT");
+    if (atexit_env && strcmp(atexit_env, "1") == 0) {
+        pb_log("[exit] PB_EXIT_ATEXIT=1: returning %d from main (guest __cxa_atexit dtors will run)\n",
+               code);
+        fflush(NULL);
+        return code;
+    }
+    pb_log("[exit] graceful _exit(%d) after save flush; skipping guest __cxa_atexit dtors while guest threads may be live (PB_EXIT_ATEXIT=1 restores them)\n",
+           code);
+    fflush(NULL);
+    _exit(code);
+    return code;  /* unreachable */
+}
+
 static void *pb_term_watch_thread(void *arg)
 {
     (void)arg;
@@ -1560,12 +1592,13 @@ int main(int argc, char **argv)
                 if (g_term_sig) {
                     pb_log("[save] exiting after signal %d (saved=%d)\n",
                            (int)g_term_sig, want);
-                    return 128 + (int)g_term_sig;
+                    return pb_graceful_exit(128 + (int)g_term_sig);
                 }
+                return pb_graceful_exit(0);
             }
         }
     }
 
     pb_log("[boot] done (milestone 1)\n");
-    return 0;
+    return pb_graceful_exit(0);
 }
