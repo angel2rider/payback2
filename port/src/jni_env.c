@@ -573,6 +573,19 @@ static uint64_t j_prim(void *e, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
             }
             pb_jni_note(m->cls, m->name, m->sig, (uint64_t)v);
             return (uint64_t)v;
+        } else if (!strcmp(m->name, "ANDROID_ShowPrivacyOptions") && getenv("PB_NET_TEST")) {
+            /* Transport testing only: on device this shows the UMP/GDPR
+             * consent UI and Java calls back GAME_1OnlinePermissionGranted
+             * when consent is granted. PB_NET_TEST synthesises that consent-
+             * granted callback directly (guest VA 0xEFA08, dynsym-verified:
+             * loader vmin=0 so PB.base+VA is the guest address) so the
+             * consent gate (flagA @0x3BA028) flips for loopback testing.
+             * This is NOT a real UMP/GDPR consent, sign-in, or server
+             * acceptance. Default (env unset) falls through unchanged. */
+            pb_log("[jni][PB_NET_TEST] ANDROID_ShowPrivacyOptions -> SYNTHETIC consent-granted callback GAME_1OnlinePermissionGranted (SYNTHETIC, not a real UMP/GDPR consent)\n");
+            if (PB.base)
+                ((void (*)(void *, void *))((char *)PB.base + 0xEFA08))(NULL, NULL);
+            return 0;
         } else if (!strcmp(m->name, "GMS_getLastInviteVariant")) {
             /* Java: `int i = mLastAcceptedInviteVariant; ... return i;` with
              * the field initialised to -1.  The engine polls this every
