@@ -564,4 +564,60 @@ check('sFBase wires stdin/stdout/stderr tokens without touching file map', () =>
   assert.equal(s.stats().platformFiles, before);
 });
 
+check('sync/fsync/fdatasync flush open files, return 0, respect detached handles', () => {
+  const data = new Map();
+  const calls = [];
+  const slog = [];
+  const persist = {
+    loadAll: () => [...data.entries()].map(([k, v]) => [k, v.slice()]),
+    save: (p, bytes) => { const c = Uint8Array.from(bytes); calls.push(['save', p, c]); data.set(p, c); },
+    delete: (p) => { calls.push(['delete', p]); data.delete(p); },
+  };
+  const lc = createSceneLibc({
+    memory: buffer, heapBase: 0x06640000, heapEnd: 0x06650000, persist,
+    now: () => NOW, onLog: (m) => slog.push(m),
+  });
+  const lh = lc.handlers;
+  const le = makeEngine(buffer);
+  assert.equal(typeof lh.sync, 'function', 'sync handler exists');
+  assert.equal(typeof lh.fsync, 'function', 'fsync handler exists');
+  assert.equal(typeof lh.fdatasync, 'function', 'fdatasync handler exists');
+  // sync() with nothing open (and a stale garbage x0, as at pc 0x1cb3b4) is a no-op success
+  assert.equal(call(lh, 'sync', le, 0xdeadbeef), 0);
+  const a = 0x02530000, b = a + 0x100, payload = a + 0x200, mode = a + 0x300;
+  const openWrite = (name, bytes) => {
+    wstr(le, a, '/files/' + name); wstr(le, mode, 'wb');
+    const f = call(lh, 'fopen', le, a, mode);
+    assert.ok(f, 'open ' + name);
+    le.mem_write(payload, bytes);
+    assert.equal(call(lh, 'fwrite', le, payload, 1, bytes.length, f), bytes.length);
+    return f;
+  };
+  const f1 = openWrite('Sync.sav', new Uint8Array([7, 7, 7]));
+  const f2 = openWrite('Sync2.sav', new Uint8Array([8, 8]));
+  calls.length = 0;
+  // still open (no fclose/fflush): sync() must flush every open file
+  assert.equal(call(lh, 'sync', le, 0xdeadbeef), 0, 'sync returns 0');
+  assert.deepEqual(data.get('Sync.sav'), new Uint8Array([7, 7, 7]), 'sync flushed Sync.sav');
+  assert.deepEqual(data.get('Sync2.sav'), new Uint8Array([8, 8]), 'sync flushed Sync2.sav');
+  // fsync/fdatasync are the same durability point here and never fail on a bad fd
+  calls.length = 0;
+  le.mem_write(payload, new Uint8Array([9]));
+  assert.equal(call(lh, 'fwrite', le, payload, 1, 1, f1), 1);
+  assert.equal(call(lh, 'fsync', le, 99999), 0, 'fsync returns 0 for an unmapped fd');
+  assert.deepEqual(data.get('Sync.sav'), new Uint8Array([7, 7, 7, 9]), 'fsync flushed the open file');
+  assert.equal(call(lh, 'fdatasync', le, 99999), 0, 'fdatasync returns 0');
+  assert.equal(slog.filter((l) => l === '[libc] sync()').length, 1, 'sync logs once');
+  // detached handle: removed while open, sync must not resurrect the persisted key
+  wstr(le, a, '/files/Sync.sav');
+  assert.equal(call(lh, 'remove', le, a), 0);
+  assert.ok(!data.has('Sync.sav'));
+  calls.length = 0;
+  assert.equal(call(lh, 'sync', le), 0);
+  assert.ok(!calls.some((x) => x[0] === 'save' && x[1] === 'Sync.sav'), 'sync does not resurrect a detached handle');
+  assert.ok(!data.has('Sync.sav'));
+  assert.equal(call(lh, 'fclose', le, f1), 0);
+  assert.equal(call(lh, 'fclose', le, f2), 0);
+});
+
 console.log('validate_scene_libc: ALL CHECKS PASSED');

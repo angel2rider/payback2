@@ -267,6 +267,11 @@ export function createSceneLibc(options = {}) {
     catch (e) { persistErrors++; onLog(`[libc] persist.save(${st.path}) failed: ${e.message}`); }
   }
   const openFiles = new Map();  // FILE* token -> state
+  let syncLogged = false;
+  function flushAllPersist() {
+    // flushPersist itself guards detached handles (removed/renamed paths).
+    for (const st of openFiles.values()) flushPersist(st);
+  }
   const sinkStates = new Map(); // Bionic __sF tokens keep persistent EOF/error flags
   let nextToken = FILE_TOKEN_BASE;
 
@@ -842,6 +847,21 @@ export function createSceneLibc(options = {}) {
       if (e) flushPersist(openFiles.get(toNum(e.reg_read_i64(0))));
       return 0;
     },
+    // sync(void) — the guest's only call site (pc 0x1cb3b4, PLT 0x379690 ->
+    // GOT 0x3900f0 "sync") sets up no argument and overwrites x0 with 0
+    // immediately after (mov w0,wzr at 0x1cb3b8), so the return is unused.
+    // Durability point: every byte this layer persists already goes through
+    // flushPersist on fflush/fclose, so syncing is flushing all open files.
+    sync() {
+      flushAllPersist();
+      if (!syncLogged) { syncLogged = true; onLog("[libc] sync()"); }
+      return 0;
+    },
+    // No fd table exists in this layer (fileno() above is a stub), and there
+    // is no guest call site for either name; treat them as the same
+    // durability point rather than guessing an fd -> FILE* mapping.
+    fsync() { return handlers.sync(); },
+    fdatasync() { return handlers.sync(); },
     feof(e) {
       const st = stdioState(e.reg_read_i64(0));
       return st && st.eof ? 1 : 0;
