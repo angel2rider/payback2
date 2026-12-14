@@ -114,3 +114,56 @@ analysis), not more generic session sweeping.
 - W1.6: 'IN PROGRESS' — population corrected to 25 fn / 24,866 insns and fully classified
   by gate, but no member was driven to execution; per-function trigger identification is
   the next step. Suggest correcting '24 functions' -> '25 functions' in PLAN/roadmap text.
+
+## W1.6 driven-session gate probe - `0x160e98` shares the Wave 8 `0x1563d28` bootstrap gate (2026-12-14)
+
+- **Claim:** `0x160e98` (591 insns, Group D HOT) is not entered by any driven single-player
+  route, and its covered call sites are guarded by the same bit-record run-length cap field
+  `0x1563d28` documented in [Wave 8 §1](WAVE8_2026-12-11.md): the runtime value is 0 in every
+  sampled state, so the Wave 8 bootstrap fixed point (`field=1` => `3d28=0`) keeps this
+  function out of reach on the shipped build. The same byte also guards `0x188b48` (Group A
+  master) at its sole covered call site. This extends the Wave 8 reclassification to two more
+  of the 25; it adds no new mechanism.
+- **Scope:** Host Linux x86_64 (`box-9`); Chromium 154.0.8037.57 under Xvfb with
+  ANGLE/SwiftShader software GL. Engine `web/engine/libpayback2.so` sha256
+  `400228b627c15ce2...`; pinned `wasm_translator/scene.wasm` `6543e22b...3189f` restored
+  byte-identically after every run (`cmp` -> `RESTORED_IDENTICAL`); instrumented scratch module
+  `84743371...f32c`. Routes: full drive (boot, match entry, 40 input batches, pause, pause
+  grid, menu grid), 180 s continuous match, every top-level menu with submenu grids, and a
+  two-boot persistence restore (`restored=2`).
+- **Evidence:**
+  - Drive: `BOOT covered 278` -> `MATCH_ENTRY 722 (marker 63)` -> `MATCH_PLAY 824` ->
+    `PAUSE 825` -> `PAUSE_SWEEP 840` -> `MENU_SWEEP 841`; `fired:{}` at every stage.
+  - 180 s match, positive controls in the same session:
+    `T159 {"covered":827,"fired":{},"ctl":{"e5d44":241,"1b2284":2795,"16a9d8":2796,"1806a0":2796}}`;
+    `PAUSE_SWEPT {"covered":834,"fired":{},"ctl":{"1b2284":4078,"210b58":12,"31d0d8":8}}`.
+  - Two-boot restore: `BOOT2_MATCH {"covered":725,"restored":2,"fired":{}}`,
+    `BOOT2_PLAY {"covered":828,"fired":{}}`.
+  - Menus: `ENTER_OPTIONS 843`, `ENTER_EXTRAS 845`, `ENTER_HELP 846`; `fired:{}` each.
+  - Gate sampling (same sessions): `BOOT {"b28":0,"b2c":0}` -> `MATCH {"b28":0,"b2c":1}` ->
+    `PAUSE/MENU/OPTIONS_IN/OPTIONS_SWEPT {"b28":0}`; sweeping 33 OPTIONS points never moved
+    `b28`. Singleton `*(0x38df78)=0x1a26bc8`, compare target `0x1a340d8`.
+  - Static: `0x168d28` (in covered `0x168ca4`) and `0x16cd14` (in covered `0x16c408`) are each
+    preceded by `ldrb w8,[0x1563d28]; cbz w8,ret` and
+    `cmp [x0+0x20],*(0x38df78)+0xd510; b.eq ret`. `0x18fbe4` (sole covered site of
+    `0x188b48`) is preceded by `ldrb w10,[0x1563d28]; cbz w10,skip; bl 0x144548; bl 0x188b48`.
+  - Static: a text-wide scan found no nonzero store to `0x1563d28` (all direct stores zero it),
+    consistent with Wave 8's memcpy caveat.
+- **Limitations:** Software GL under Xvfb; blind grid clicks cannot enumerate every screen, and
+  a driven zero is not by itself proof of unreachability - the Wave 8 bootstrap mechanism
+  supplies the design-level argument here. This section extends Wave 8's `0x1563d28` fixed
+  point to `0x160e98` and `0x188b48`; the memcpy-into-region caveat and shipped-build scope
+  from Wave 8 apply unchanged. `build_index.py` regenerates 4806 functions / 675,796 insns on
+  this host (pyelftools 0.33, capstone 5.0.9) versus the committed map's 4808 / 675,875; the
+  HOT population still recomputes to 26 fn / 41,360 insns against `hits_baseline.json`, so the
+  classification is unaffected. Counters are guest-function entry counts only; no
+  visual/gameplay equivalence is claimed.
+- **Regression gate:** Rerun
+  `DISPLAY=:99 tools/cover/.out/run_cover.sh tools/cover/.out/w16_long.mjs 480` on a rebuilt
+  instrumented module: expect the controls to increment and all 25 HOT to stay 0. Any
+  `cov_160e98>0` or `cov_188b48>0` moves that function out of this classification. Any
+  `strb wN` (N!=0) to `0x1563d28`, or any session sample with `b28!=0`, reopens the Wave 8
+  bootstrap question for that route.
+
+Status: `W1.6` remains `IN PROGRESS`; this section is `PASS (SCOPED)` evidence for the tested
+routes only, not a completion claim.
