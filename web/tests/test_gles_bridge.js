@@ -95,7 +95,7 @@ function fixture(config = {}) {
   };
   gl.drawingBufferWidth = config.width ?? 1920;
   gl.drawingBufferHeight = config.height ?? 1080;
-  gl.DEPTH_BITS = 24; gl.STENCIL_BITS = 8; gl.MAX_TEXTURE_SIZE = 4096;
+  gl.DEPTH_BITS = 0x0d56; gl.STENCIL_BITS = 0x0d57; gl.MAX_TEXTURE_SIZE = 0x0d33;
   gl.getContextAttributes = () => config.contextAttributes ||
     { alpha: false, depth: true, stencil: true, antialias: false, samples: 0 };
   gl.texImage2D = (...args) => {
@@ -1127,6 +1127,25 @@ test("EGL config/surface queries report the real canvas and its context attribut
   f.invoke("eglQuerySurface", { x: [E.DISPLAY, surface2, E.HEIGHT, 0x6404] });
   assert.deepEqual([u32At(f, 0x6400), u32At(f, 0x6404)], [640, 480]);
   assert.equal(f.bridge.stats.eglSurfaces, 2);
+
+  // An EGL config is immutable: it describes the canvas context, not whatever
+  // framebuffer happens to be bound when the guest queries it. Bind-state
+  // changes must not move DEPTH_SIZE/STENCIL_SIZE/MAX_PBUFFER_WIDTH.
+  const frozen = fixture({ width: 1280, height: 720,
+    parameters: [[0x0d56, 24], [0x0d57, 8], [0x0d33, 4096]] });
+  frozen.invoke("eglGetDisplay", { x: [0] });
+  frozen.invoke("eglChooseConfig", { x: [E.DISPLAY, 0, 0x6100, 4, 0x6200] });
+  const frozenValue = name => {
+    frozen.invoke("eglGetConfigAttrib", { x: [E.DISPLAY, E.CONFIG, name, 0x6300] });
+    return u32At(frozen, 0x6300);
+  };
+  assert.deepEqual([frozenValue(E.DEPTH), frozenValue(E.STENCIL), frozenValue(0x302c)],
+    [24, 8, 4096]);
+  frozen.parameters.set(0x0d56, 16); // as if a smaller FBO were now bound
+  frozen.parameters.set(0x0d57, 0);
+  frozen.parameters.set(0x0d33, 512);
+  assert.deepEqual([frozenValue(E.DEPTH), frozenValue(E.STENCIL), frozenValue(0x302c)],
+    [24, 8, 4096]);
 });
 
 test("first surface creates two distinct EGL contexts and makeCurrent tracks the second", () => {

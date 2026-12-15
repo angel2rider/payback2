@@ -1248,15 +1248,23 @@
       const value = gl.getParameter(pname);
       return typeof value === "number" ? value : null;
     }
+    const configAttrs = gl && typeof gl.getContextAttributes === "function"
+      ? gl.getContextAttributes() : null;
+    // An EGL config is immutable: snapshot the context's values once at install
+    // instead of reading whatever framebuffer happens to be bound at query time.
+    const configSnapshot = {
+      depth: glBits(gl && gl.DEPTH_BITS),
+      stencil: glBits(gl && gl.STENCIL_BITS),
+      maxTexture: glBits(gl && gl.MAX_TEXTURE_SIZE),
+    };
     function configAttrib(name) {
-      const attrs = gl && typeof gl.getContextAttributes === "function"
-        ? gl.getContextAttributes() : null;
+      const attrs = configAttrs;
       switch (name) {
         case C.EGL_BUFFER_SIZE: return 32;
         case C.EGL_RED_SIZE: case C.EGL_GREEN_SIZE: case C.EGL_BLUE_SIZE:
         case C.EGL_ALPHA_SIZE: return 8;
-        case C.EGL_DEPTH_SIZE: return glBits(gl && gl.DEPTH_BITS) ?? (attrs && attrs.depth ? 24 : 0);
-        case C.EGL_STENCIL_SIZE: return glBits(gl && gl.STENCIL_BITS) ?? (attrs && attrs.stencil ? 8 : 0);
+        case C.EGL_DEPTH_SIZE: return configSnapshot.depth ?? (attrs && attrs.depth ? 24 : 0);
+        case C.EGL_STENCIL_SIZE: return configSnapshot.stencil ?? (attrs && attrs.stencil ? 8 : 0);
         case C.EGL_SAMPLES: return attrs && attrs.samples ? attrs.samples : 0;
         case C.EGL_SAMPLE_BUFFERS: return attrs && attrs.antialias ? 1 : 0;
         case C.EGL_SURFACE_TYPE: return C.EGL_WINDOW_BIT | C.EGL_PBUFFER_BIT;
@@ -1264,7 +1272,7 @@
           return webgl2 ? C.EGL_OPENGL_ES2_BIT | C.EGL_OPENGL_ES3_BIT : C.EGL_OPENGL_ES2_BIT;
         case C.EGL_CONFIG_ID: return 1;
         case C.EGL_MAX_PBUFFER_WIDTH: case C.EGL_MAX_PBUFFER_HEIGHT:
-          return glBits(gl && gl.MAX_TEXTURE_SIZE) ?? 0;
+          return configSnapshot.maxTexture ?? 0;
         case C.EGL_LEVEL: case C.EGL_CONFIG_CAVEAT: case C.EGL_NATIVE_VISUAL_TYPE:
         case C.EGL_NATIVE_VISUAL_ID: case C.EGL_TRANSPARENT_TYPE:
         case C.EGL_TRANSPARENT_RED_VALUE: case C.EGL_TRANSPARENT_GREEN_VALUE:
