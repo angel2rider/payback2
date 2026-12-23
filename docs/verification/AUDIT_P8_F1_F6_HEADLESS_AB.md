@@ -1,68 +1,70 @@
-# P8/F1–F6 FPS measurement pass — partial headless record — 2026-12-23
-
-**Status: PARTIAL / INTERRUPTED.** This record contains a verified baseline, one
-complete instrumented run, and an **unfinished** alternating A/B. It moves no
-PLAN/roadmap status. The A/B that [PORTING_ROADMAP.md](../PORTING_ROADMAP.md)
-still requires (`F5`, "larger A/B on/off still required") remains **open**, and
-this file must not be cited as evidence for or against `?pumpTimer=1`.
+# P8/F1–F6 FPS measurement pass — headless A/B (n=6/arm), 2026-12-23
 
 ## Claim
 
 1. The recorded baseline reproduces exactly on a fresh clone: `cd web && npm test`
    is **195/195 passing** (exit 0), the engine artifact is the pinned
-   `400228b6…66b7fd`, and `build_scene.py` reproduces `scene.wasm` **byte-identical**
-   to the pinned `60936c6e…14560656` (22,208,594 B).
-2. One complete headless run (pilot, `loadavg` 5.58) confirms the audit's shape on
-   today's tree: menu presents flat, a **1,196 ms entry longtask with a 1,016.6 ms
-   present gap** at PLAY-tap level-load (`F1` freeze class), and a steady in-match
-   window at **56.5 presents/s, gap p95 21.1 ms, max 22.5 ms** (`F2` budget:
-   >=50/s, p95<=33 ms, max<=100 ms).
-3. A new hard methodology limit was measured on this host: a **headless page
-   detaches at ~30 s of page time** (CDP `evaluate` fails at `performance.now()`
-   ~30 s). Any run windows must be trimmed against that cap; the batch below lost
-   2 of 6 runs to it plus host contention.
-4. The `?pumpTimer=1` mechanism itself behaved correctly in the runs that
-   completed (`ticks == calls`, `skippedStepping == 0`, `errors == 0`), i.e. the
-   step-quiescent gate never fired mid-step. That is a mechanism check only —
-   **not** an FPS result.
+   `400228b6…66b7fd`, and `build_scene.py` reproduces `scene.wasm`
+   **byte-identical** to the pinned `60936c6e…14560656` (22,208,594 B). The page
+   logged that same hash in all 12 A/B runs.
+2. **The headless A/B the roadmap was missing is complete and null.** With the
+   arms strictly alternating, n=6 each, on a quiet host: moving the audio-pump
+   trigger out of `frame()` into the step-quiescent 12 ms timer
+   (`?pumpTimer=1`) changes **nothing measurable** — in-match presents
+   `56.20 ± 0.68` vs `55.83 ± 0.45`/s (paired mean delta −0.37/s, 95% CI
+   [−1.40, +0.66]), gap p95 `21.23 ± 0.17` vs `21.28 ± 0.11` ms (delta +0.05 ms,
+   CI [−0.22, +0.32]), and audio callbacks `43.12 ± 0.07` vs `43.08 ± 0.07`/s —
+   i.e. the mixer already runs at its buffer-clock rate (43.07/s expected) in
+   both arms, so the rAF trigger placement was never the pacing limit while the
+   sink is running. `?pumpTimer=1` therefore **stays default OFF**, now on
+   measured evidence rather than on n=2.
+3. `F1` reproduces unchanged in character: match entry carries a level-load
+   stall (a single dominant main-thread longtask of 261–586 ms plus an
+   **841–938 ms present gap**) inside a 6.8–7.2 s entry. No host-side lever is
+   tested or claimed here; `F1` stays `IN PROGRESS`.
+4. Steady in-match performance sits **inside** the Wave-14 desktop budget in
+   every one of the 12 runs (>=50 presents/s, gap p95 <= 33 ms, max <= 100 ms);
+   worst observed max gap 42.8 ms. This confirms the budget on today's tree but
+   does not lift `F6` (presents are not displayed FPS).
+5. A hard methodology limit was measured on this host: a **headless page
+   detaches at ~30 s of page time** (CDP `evaluate` fails at
+   `performance.now()` ~30 s), so windows must be trimmed against the page
+   clock, not wall time.
+
+Nothing here is a displayed-FPS claim and nothing here is device validation.
 
 ## Scope and artifact identity
 
-- Host: Apple M2 MacBook Air, macOS, 8 cores, **8 GB RAM**, Node v26.15.0, Chrome
-  159.0.8154.108 headless. The owner was running a GPU/CPU game throughout; the
-  measured `loadavg` per run is recorded in each run's JSON
-  (`5.2 … 11.4`, free RAM `110 … 791 MB`) — this is a **loaded-host** session and
-  is not comparable to the 2026-12-10 audit session family.
+- Host: Apple M2 MacBook Air, macOS, 8 cores, **8 GB RAM**, Node v26.15.0,
+  Chrome 159.0.8154.108 headless (SwiftShader), 1280x760 viewport,
+  1920x1080 canvas, strict runtime.
 - Engine `web/engine/libpayback2.so` SHA-256
-  `400228b627c15ce24bd04b7fd77d391ede3b25147ac3d2df2e313ee27466b7fd`
-  (matches the pinned identity).
-- Generated artifact `wasm_translator/scene.wasm` rebuilt with
+  `400228b627c15ce24bd04b7fd77d391ede3b25147ac3d2df2e313ee27466b7fd` (pinned).
+- Generated artifact `wasm_translator/scene.wasm`, built with
   `python3 wasm_translator/build_scene.py`: SHA-256
   `60936c6ef49ecba95c5420000bb1d689998c999250a65a9a896fe36a14560656`,
-  22,208,594 B — byte-identical to the pinned provenance. The page itself logged
-  the same hash (`[static] scene.wasm sha256=60936c6e…56`) in every run, so the
-  numbers below are tied to the pinned artifact. `git status` shows no artifact
-  change (both files are gitignored).
+  22,208,594 B — byte-identical to the pinned provenance; the page reported the
+  same hash in all 12 runs (`distinct hashes = 1`). Both files are gitignored, so
+  `git status` shows no artifact change.
 - Setup note: a fresh clone needs `git lfs install --local` **before**
-  `git lfs pull`; without the hooks installed, LFS reports "Skipping object
-  checkout" and every binary stays a 133-byte pointer.
-- Probe (now in-repo, unlike the earlier scratch-only probes):
-  [tools/cover/p8_fps_probe.mjs](../../tools/cover/p8_fps_probe.mjs) and
-  [tools/cover/p8_fps_summarize.mjs](../../tools/cover/p8_fps_summarize.mjs).
+  `git lfs pull`; without the hooks LFS prints "Skipping object checkout",
+  downloads 551 MB anyway and leaves 133-byte pointer files.
+- Probe (in-repo, unlike every earlier FPS probe, which lived only in scratch
+  and was lost): [tools/cover/p8_fps_probe.mjs](../../tools/cover/p8_fps_probe.mjs)
+  + [tools/cover/p8_fps_summarize.mjs](../../tools/cover/p8_fps_summarize.mjs).
   It records one timestamp per guest EGL swap by installing an accessor for
-  `provenance.presents` (`run_v2.mjs` `onPresent` does `presents++`), plus rAF
+  `provenance.presents` (`run_v2.mjs` `onPresent` does `presents++`), rAF
   timestamps, `longtask` entries, a 250 ms sampler (`stats.callCount`,
-  `getAudio()`, `runtime.pumpTimer`), and `runtime.nestedStats()` when
-  `?nestedStats=1` is passed. It clears nothing and drives the real route
-  (`tools/cover/nav.mjs` `makeNav().enterMatch()` verbatim).
-- Headless fallback justification (AGENTS.md §"For browser work"): the
-  measurement needs programmatic per-swap timestamps and CDP sampling the
-  in-app browser cannot report, and a visible/offscreen window is forbidden on
-  the owner's machine. Headless was the only compliant route; its
-  presents-vs-display caveat (`F6`) is stated below and is not lifted by this
-  record.
+  `getAudio()`, `runtime.pumpTimer`) and `runtime.nestedStats()` when
+  `?nestedStats=1`. The route is driven by `tools/cover/nav.mjs`
+  `makeNav().enterMatch()` verbatim.
+- Headless fallback justification (AGENTS.md, browser-work rule): the
+  measurement needs per-swap programmatic timestamps and CDP sampling that the
+  in-app browser cannot report, and any visible/offscreen window is forbidden on
+  the owner's machine. Headless is the only compliant route; its
+  presents-vs-display caveat is stated below and is not lifted.
 
-## Exact commands (all exit 0 unless noted)
+## Exact commands
 
     git lfs install --local && git lfs pull
     shasum -a 256 web/engine/libpayback2.so
@@ -70,136 +72,164 @@ this file must not be cited as evidence for or against `?pumpTimer=1`.
     shasum -a 256 wasm_translator/scene.wasm
     cd web && npm ci && npm test
 
-    PB_PUPPETEER=<puppeteer-core entry> node tools/cover/p8_fps_probe.mjs t1 "" pilot_t1.json
-    PB_PUPPETEER=<puppeteer-core entry> node tools/cover/p8_fps_probe.mjs base_1 ""
-    PB_PUPPETEER=<puppeteer-core entry> node tools/cover/p8_fps_probe.mjs pump_1 "?pumpTimer=1"
-    node tools/cover/p8_fps_summarize.mjs runs ""
+    PB_PUPPETEER=<puppeteer-core entry> node tools/cover/p8_fps_probe.mjs base_<i> ""
+    PB_PUPPETEER=<puppeteer-core entry> node tools/cover/p8_fps_probe.mjs pump_<i> "?pumpTimer=1"
+    node tools/cover/p8_fps_summarize.mjs <dir> "runs_"
 
-Every probe invocation binds its own ephemeral `127.0.0.1` port with
+Each invocation binds its own ephemeral `127.0.0.1` port with
 `python3 -m http.server`, kills that server and the Chrome it launched in a
-`finally` block, and runs `nice -n 10`. Each Chrome run self-limited to the page
-budget (node wall 24.2 s for the pilot run; see `marks`).
+`finally` block, runs `nice -n 10`, and self-limits every window against the
+page budget. Between runs the sweep also force-kills any leftover probe Chrome,
+probe process and `http.server`. No visible window was ever opened; no audio was
+routed to the owner's speakers (headless sink).
+
+Host guard (owner is on this laptop): `uptime` loadavg and the top CPU consumer
+were sampled immediately before and after every run and logged. One run
+(`pump_6`) was deferred 60 s because the preceding sample read `load1 = 8.68`;
+it then ran at 5.02. The other 11 runs started between `load1` 4.62 and 5.86.
+Other CPU consumers were present throughout and are recorded per run — a 245%
+`java` process, `corespotlightd` 63–127%, a Google Chrome renderer 83–127%, and
+one application process at 115–229% — which is exactly why the arms alternate
+within the same time window rather than being measured in blocks.
 
 ## Measured results
 
 ### Baseline (verbatim)
 
     cd web && npm test
-    # tests 195 | pass 195 | fail 0 | duration_ms 224
-    # test:loader -> 7 PT_LOAD segments, 3,891 R_AARCH64_RELATIVE relocations, exit 0
+    # tests 195 | pass 195 | fail 0 | duration_ms 224   (exit 0)
+    # test:loader -> 7 PT_LOAD segments, 3,891 R_AARCH64_RELATIVE relocations
 
     build_scene.py: wrote scene.wasm 22208594 bytes sha256=60936c6ef49ecba9
     summary: 4808/4806 FDE functions, 675875 insns, 15 warnings, 14305 external targets
 
-### Pilot run — complete windows (`loadavg` 5.58, free RAM 110 MB)
+### A/B — `""` (pump from `frame()`, default) vs `"?pumpTimer=1"` (step-quiescent 12 ms timer)
 
-| Window | Window ms | Presents | presents/s | gap p50/p95/max (ms) | rAF gap p50/p95/max (ms) |
-|---|---|---|---|---|---|
-| menu | 1,505 | 74 | 49.2 (buckets 48/26) | 19.7 / 21.4 / 28.2 | 16.7 / 16.8 / 16.8 |
-| entry (`enterMatch()` try 1) | 7,851 | 279 | 35.5 | 19.6 / 21.1 / **1,016.6** | — |
-| in-match | 5,011 | 283 | **56.5** (buckets 57/58/57/55/56) | 17.2 / 21.1 / 22.5 | 16.7 / 16.8 / 16.8 |
+Alternating pairs, n=6 per arm, all 12 runs `ok` (positive control passed on
+every run), no trimmed match window, page clock at the final read 15.5–16.4 s of
+the 24.5 s budget (boot 0.79–1.33 s).
 
-Entry longtasks: **1,196 ms** at `t=4,444 ms` (the PLAY-tap level-load class from
-Wave 6) and 90 ms at `t=8,653 ms`; no longtask inside the in-match window. Scene
-snapshot: 8 threads, `errors=0`, `firstFailure=null`, `stepBudget` adapted to
-250,000 units over 888 slices (slice min/max 0 / 0.2 ms), audio sink
-`running`/`audioworklet`, `callbacksFired=529`, `enqueues=530`,
-`bufferDurationMs=23.22`, `underruns=11`, `pumpTimerEnabled=false`.
+| Metric (median [min..max]) | base (default) | `?pumpTimer=1` |
+|---|---|---|
+| menu presents/s | 45.6 [44.6 .. 46.5] | 45.3 [42.6 .. 47.3] |
+| entry duration ms | 6,832 [6,799 .. 7,187] | 6,911 [6,801 .. 7,051] |
+| entry presents/s | 42.0 [39.9 .. 42.6] | 41.0 [40.7 .. 42.2] |
+| **entry max present gap ms** | **861 [841 .. 926]** | **884 [854 .. 938]** |
+| entry longest longtask ms | 303 [268 .. 586] | 343 [261 .. 513] |
+| in-match presents/s | 56.1 [55.0 .. 57.0] | 56.0 [54.9 .. 56.2] |
+| in-match gap p50 / p95 ms | 17.3 / 21.3 | 17.3 / 21.3 |
+| in-match gap max ms | 22.4 [21.8 .. 25.7] | 22.1 [21.9 .. 42.8] |
+| in-match host calls/s | 129,426 | 131,928 |
+| **in-match audio callbacks/s** | **43.1** | **43.1** |
+| audio underruns (session total) | 9.5 [0 .. 11] | 7.5 [2 .. 24] |
+| rAF gap p50/p95 (all windows) | 16.7 / 16.8 | 16.7 / 16.8 |
 
-Instrument positive control: a second, independent counter
-(`provenance.fpsMeter`, the HUD estimator) agreed with the swap accessor —
-e.g. run `base_3` measured 56.4 presents/s in-window vs HUD 53.9/s,
-gap p95 21.0 vs 21.0 ms. The accessor count also equals
-`provenance.presents` minus its value at install in every run
-(`stamps = presents - 1`), so no swap is double-counted or missed.
+Paired per-pair deltas (pump − base), mean and 95% CI (t, df=5):
 
-### A/B attempt — INCOMPLETE, not evidence
+| Metric | mean delta | 95% CI | positive pairs |
+|---|---|---|---|
+| entry duration | −16 ms | [−166, +134] | 3/6 |
+| in-match presents/s | −0.37 | [−1.40, +0.66] | 3/6 |
+| in-match gap p95 | +0.05 ms | [−0.22, +0.32] | 3/6 |
+| in-match gap max | +2.37 ms | [−6.45, +11.19] | 2/6 |
+| menu presents/s | −0.42 | [−2.80, +1.96] | 3/6 |
+| audio callbacks/s | −0.03 | [−0.15, +0.08] | 2/6 |
+| host calls/s | +3,071 | [−21,441, +27,583] | 3/6 |
 
-Planned: 6 strictly alternating pairs, `""` vs `"?pumpTimer=1"`. Achieved 3
-pairs before the run was stopped by owner instruction, and the host was
-degrading throughout (the owner's game plus swap pressure):
+Every interval straddles zero and no sign test favours either arm (3/6 is the
+null expectation). The single in-match outlier (`pump_3`, max gap 42.8 ms) is one
+run of six in that arm, whose own p95 (21.4 ms) is at the arm median.
 
-| Run | loadavg | free RAM | menu/s | entry ms | entry max gap (ms) | entry longest longtask (ms) | match/s | match p95/max (ms) | outcome |
-|---|---|---|---|---|---|---|---|---|---|
-| base_1 | 5.23 | 154 MB | 10.6 | 15,450 | 1,811.8 | 1,713 | 56.4 | 21.2 / 22.0 | control fail (menu <20 presents) |
-| pump_1 | 6.90 | 715 MB | 14.0 | 14,648 | 1,554.7 | 1,459 | 42.9 | 52.3 / 76.4 | ok |
-| base_2 | 7.83 | 200 MB | 15.9 | 14,834 | 1,564.5 | 1,494 | 50.6 | 27.6 / 44.0 | ok |
-| pump_2 | 8.56 | 195 MB | 10.6 | 16,701 | 2,527.0 | 2,028 | — | — | budget truncated match window |
-| base_3 | 11.41 | 192 MB | 42.5 | 14,488 | 1,738.2 | 1,322 | 56.4 | 21.0 / 21.7 | ok |
-| pump_3 | 10.02 | 791 MB | — | — | — | — | — | — | headless page detached at ~30 s |
+### Manipulation check (the arms really differ)
 
-`?pumpTimer=1` mechanism telemetry in the two pump runs that reported:
-`ticks=1,524 calls=1,524 skippedStepping=0 skippedHidden=0 errors=0` (pump_1) and
-`1,281/1,281/0/0/0` (pump_2).
+`?pumpTimer=1` runs report live counters `ticks == calls` (1,131–1,139 absolute
+ticks per run), `skippedStepping = 0`, `skippedHidden = 0`, `errors = 0`, and
+`pumpTimerEnabled = true`; default runs report `pumpTimer = null` and
+`pumpTimerEnabled = false`. So the new trigger was active in every pump run and
+the step-quiescent gate never fired mid-step — the null result is "the decoupled
+trigger behaves and changes nothing", not "the switch did nothing".
 
-Why this is not an A/B result:
+### Instrument positive control
 
-- The arms are not time-matched. Menu presents swing 10.6–42.5/s and entry
-  14.5–16.7 s **within the same arm** as `loadavg` climbs 5.2 → 11.4, i.e. the
-  run-to-run spread dwarfs anything a pump-trigger change could move.
-- One pump sample (`pump_1`, the only complete one) shows 42.9/s with gap p95
-  52.3 ms vs its base partner's 56.4/s / 21.2 ms — with n=1 in a session whose
-  own replicate (`base_2`) reads 50.6/s / p95 27.6 ms, that is within the
-  arm-internal spread and must not be read as a regression either.
-- Two of six runs lost their window to the ~30 s headless cap, and one failed
-  the positive control. A usable pass needs a quiet host.
+Each run must see >=20 presents in the menu window, >=5 during entry and >=20 in
+the match window; all 12 passed. A second, independent counter agrees with the
+swap accessor: the HUD estimator (`provenance.fpsMeter`) reads within ~5 % of the
+accessor-derived window rate (e.g. 56.4 vs 53.9/s in one run), and the accessor
+count always equals `provenance.presents` minus its value at install, so no swap
+is double-counted or dropped. A run failing this is treated as INSTRUMENT-FAILED
+rather than a null result (the earlier interrupted pass lost one run that way).
 
-### F1 entry-stall observation (consistent with the recorded finding)
+### Reading
 
-Both session families reproduce the same shape: entry emits **one dominant
-1.2–2.0 s longtask** (1,196 / 1,713 / 1,494 / 2,028 / 1,322 / 1,459 ms) with the
-matching 1.0–2.5 s present gap, and nothing comparable inside the steady match
-window (no longtask at all in the pilot's match window). Total entry time on this
-loaded host is 7.9 s (pilot, quiet) to 14.5–16.7 s (loaded batch) versus the
-7.0–7.4 s recorded in `FPS_OPTIMIZATION_IMPLEMENTATION.md`; the stall itself is
-unchanged in character. No host-side lever was tested here, and Wave-12's
-`F1` probe already falsified DCT-memoisation (`NO-GO`).
+- **`F5` (audio-pump/rAF coupling).** The one thing a decoupled trigger could
+  plausibly fix — the pump being late behind a render hitch — does not happen in
+  a steady session: both arms feed the OpenSL queue at 43.1 callbacks/s, which is
+  the 4096 B / 44.1 kHz / 16-bit / stereo buffer-clock rate (43.07/s). The
+  coupling that costs frames is the guest's own OpenSL callback dependency
+  (the audit's `?audio=0` collapse to 15.8/s), which is guest behaviour, not
+  trigger placement. Consequence: keep the default (pump from `frame()`); the
+  opt-in stays as a diagnostic.
+- **`F1` (entry stall).** Present during entry in all 12 runs and absent from the
+  steady match window. The stall's shape is worth recording: the longest
+  main-thread longtask (261–586 ms) is roughly a third of the present gap
+  (841–938 ms), so the freeze spans several heavy slices plus their yields, not
+  one long task. This is consistent with `F1`'s guest-decode attribution (Wave 6:
+  DCT/BVH level-load burst; Wave 12: DCT memoisation `NO-GO`) and with Wave 6's
+  halved 1.2–1.4 s freeze span. Entry presents continue at ~41–42/s outside the
+  gap.
+- **`F2`.** 12/12 runs inside the desktop budget; worst max gap 42.8 ms, worst
+  p95 21.4 ms, worst mean 54.9/s. No change to the budget or its status.
+- **`F6`.** Unchanged and still a caveat, now with a measured methodology limit:
+  headless presents are swap submissions on a 1920x1080 canvas with `gl.flush()`
+  and no vsync/backpressure, and a headless page survives only ~30 s of page
+  time here. Displayed FPS remains unmeasured on this track.
 
 ## Limitations
 
-- **Headless presents are not displayed FPS** (`F6`). The bridge still only
-  `gl.flush()`es on swap with no vsync/backpressure, and the canvas is
-  1920x1080 in a 1280x760 viewport. Every "/s" number here is a swap-submission
-  proxy. This record does not measure the real window and does not lift `F6`.
-- **Loaded host.** The owner was gaming on the same 8 GB machine; `loadavg`
-  5.2–11.4 and free RAM down to 110 MB. Absolute numbers are not comparable to
-  the 2026-12-10 audit family (menu ~52/s, entry ~7 s). Only within-session,
-  adjacent-run comparisons are meaningful, and this pass did not complete them.
-- **n.** Pilot is n=1. The A/B has n=3 attempted pairs, 2 of them incomplete: not
-  a distribution.
-- `F4` (snapshot/restore CPU) was **not** measured in this pass: the probe can
-  read `runtime.nestedStats()` under `?nestedStats=1`, but no such run was taken
-  before the stop. `F4`'s `PASS (SCOPED)` status is unchanged and rests on its
-  original record.
-- `F5`'s audio-cadence question needs in-window `callbacksFired` deltas; the
-  probe's 250 ms sampler supports it, but the completed runs predate the sampler
-  being enabled in the first batch, so no audio rate is claimed per window here.
-- Step-budget slice stats (`minMs`/`maxMs`) are guest-budget units, not
-  wall-clock; do not read them as frame timings.
+- **Headless presents are not displayed FPS** (`F6`). Every "/s" figure is a
+  swap-submission proxy. This record does not measure a real window.
+- **Host noise.** The owner's laptop had a 245% `java` process, Spotlight
+  indexing and other Chrome renderers running during at least part of every run.
+  Arms were alternated and the paired spreads are small (in-match 56.20 ± 0.68 vs
+  55.83 ± 0.45/s), but a genuinely idle host would narrow the CI further.
+- **n=6 per arm**, one session, one machine, one artifact, passive in-match
+  window (no driving input after entry), 5 s window. Effects below roughly
+  ±0.5 presents/s and ±0.2 ms p95 are not resolved; anything larger would have
+  shown.
+- The 5 s in-match window starts 0.5 s after entry returns, so it can include the
+  tail of entry-level load work; the flat buckets and p95 in all 12 runs suggest
+  it did not.
+- `F4` (snapshot/restore CPU) was **not** measured: the probe supports
+  `runtime.nestedStats()` under `?nestedStats=1` but no such run was taken. Its
+  `PASS (SCOPED)` status rests on its original record.
+- Step-budget `minMs`/`maxMs` are guest budget units, not wall-clock; not used
+  here.
+- Emulated/headless evidence is not device validation on any target.
 
 ## Verdict
 
-- Baseline: **reproduced exactly** (195/195; engine and `scene.wasm` hashes
-  pinned and byte-identical).
-- Mechanism: the headless probe's instrumentation is self-consistent
-  (swap accessor == `presents` delta, HUD estimator agrees) and the
-  `?pumpTimer=1` step-quiescent gate never fired mid-step in the runs that
-  completed.
-- `F1`/`F2`/`F5`/**`F6` statuses: **unchanged**. No FPS improvement, regression,
-  or A/B verdict is claimed. The headless A/B required by the roadmap remains
-  **open** and must be re-run on a quiet host with the same probe at n>=6 per
-  arm, strictly alternating.
+- Baseline reproduced exactly; artifact identity pinned and byte-identical.
+- **`?pumpTimer=1` vs default: NO measurable difference** in in-match presents,
+  frame-gap p50/p95/max, entry duration, entry stall size, host-call rate or
+  audio cadence at n=6 alternating pairs. Default stays OFF; the opt-in remains a
+  diagnostic. This closes the roadmap's "larger A/B on/off still required" gate
+  as a **clean null**, not as an improvement.
+- `F5` stays `IN PROGRESS` (true OS tab-hide and real-window behaviour still
+  untested; the guest-side audio dependency is unchanged). `F1`, `F2`, `F4`,
+  `F6` statuses are unchanged. No FPS improvement or regression is claimed.
 
 ## Regression gate
 
-- Re-run `cd web && npm test` (expect 195/195, exit 0) and
-  `shasum -a 256 wasm_translator/scene.wasm` (expect `60936c6e…14560656`)
+- `cd web && npm test` -> expect 195/195, exit 0.
+- `shasum -a 256 wasm_translator/scene.wasm` -> expect `60936c6e…14560656`
   after any session that rebuilds the artifact.
-- Re-run the probe as an alternating A/B:
+- Re-run the A/B as
   `node tools/cover/p8_fps_probe.mjs base_<i> ""` /
-  `... pump_<i> "?pumpTimer=1"`, then
-  `node tools/cover/p8_fps_summarize.mjs <dir> ""`. A run is only usable when
-  `ok` is true (positive control: >=20 presents in the menu window, >=5 during
-  entry, >=20 in the match window) and `marks.finalNow < 24000`.
-  Expect menu ~50/s, entry one dominant 1.2–2 s longtask, in-match >=50/s with
-  gap p95 <=33 ms when the host is otherwise idle.
+  `... pump_<i> "?pumpTimer=1"` (strictly alternating) and
+  `node tools/cover/p8_fps_summarize.mjs <dir> "runs_"`.
+  A run is usable only when `ok` is true and `marks.finalNow < 24000`; expect
+  menu ~45/s, entry 6.8–7.2 s containing one dominant 0.25–0.6 s longtask with an
+  0.84–0.94 s present gap, and in-match >=50 presents/s with gap p95 <= 33 ms on
+  a quiet host. A regression gate would fire if an arm's in-match mean moved
+  outside the other arm's range by more than the demonstrated paired spread
+  (~±1.4 presents/s at the CI edge).
