@@ -88,6 +88,7 @@ unreachability.
 | `launch.mjs` | Offscreen, unthrottled Chrome launcher (never covers user windows) |
 | `nav.mjs` | Menu navigation with assertion against engine-owned markers |
 | `kill_after.py` | External process-group watchdog (`timeout` is unreliable here) |
+| `a3_speech_probe.mjs` | Node-only (no browser) speech-path probe: drives menus, samples the speech request ring, stream handle, objective-zone table and player object. `PB_INJECT=1` is a labelled diagnostic that injects one request, never a guest trigger. See [A3 speech path record](../../docs/verification/AUDIT_A3_SPEECH_PATH_ROOT_CAUSE.md) |
 
 ## Pitfalls that invalidate a measurement
 
